@@ -527,6 +527,10 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.render(scene, clear_color(background_appearance))?;
+        #[cfg(feature = "bench-support")]
+        if std::env::var_os("PROBE_COMPARE_FULL").is_some() {
+            self.verify_back_buffer(scene, clear_color(background_appearance))?;
+        }
         self.present()
     }
 

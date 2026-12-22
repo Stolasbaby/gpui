@@ -1,5 +1,32 @@
 #[cfg(feature = "bench-support")]
 impl D3D11Renderer {
+    // Only in the untimed LoomDesktop verification DLL. Read both images as raw BGRA.
+    fn verify_back_buffer(&mut self, scene: &Scene, clear: [f32; 4]) -> Result<()> {
+        let specs = self.gpu_specs()?;
+        anyhow::ensure!(specs.is_software_emulated, "expected WARP");
+        let raw = WindowBackgroundAppearance::Opaque;
+        let actual = self.read_render_target(raw)?;
+        self.render_region(scene, clear, None)?;
+        let expected = self.read_render_target(raw)?;
+        if actual != expected {
+            let at = actual
+                .pixels()
+                .iter()
+                .zip(expected.pixels())
+                .position(|(a, b)| a != b);
+            eprintln!(
+                "WARP mismatch: {}x{}, first differing pixel {at:?}",
+                self.width, self.height
+            );
+            anyhow::bail!("partial frame differs from full redraw");
+        }
+        eprintln!(
+            "WARP matched: {}x{} {}",
+            self.width, self.height, specs.device_name
+        );
+        Ok(())
+    }
+
     // Compare raw premultiplied BGRA immediately before the actual flip.
     pub fn snapshot_and_present(
         &mut self,
