@@ -14,10 +14,14 @@ import time
 
 
 def run(args, build, scene, pair, deadline):
-    lib = args.hosts.resolve() / f"desktop-{build}"
+    host = "candidate" if args.same_host else build
+    lib = args.hosts.resolve() / f"desktop-{host}"
     env = os.environ.copy()
     env.pop("PROBE_HARDWARE", None)
     env.pop("PROBE_COMPARE_FULL", None)
+    env.pop("PROBE_OPAQUE_VS", None)
+    if args.same_host:
+        env["PROBE_OPAQUE_VS"] = build
     if args.verify:
         env["PROBE_COMPARE_FULL"] = "1"
     if args.hardware:
@@ -35,6 +39,11 @@ def run(args, build, scene, pair, deadline):
     )
     if process.returncode or b"mismatch" in process.stderr or b"different vertex count" in process.stderr:
         raise RuntimeError(f"{scene} exited {process.returncode}: {process.stderr[-2000:]!r}")
+    if args.same_host:
+        selected = re.findall(rb"Opaque VS: (\w+) \((\d+) bytes\)", process.stderr)
+        if {name for name, _ in selected} != {build.encode()}:
+            raise ValueError(f"Unexpected shader selection: {selected}")
+        report.with_suffix(".log").write_bytes(process.stderr)
     data = json.loads(report.read_bytes())
     times = sorted(data["frameMs"])
     if data["scenario"] != scene or data["frames"] != args.frames or len(times) != args.frames:
@@ -82,19 +91,23 @@ def main():
     cli.add_argument("--pairs", type=int, default=4)
     cli.add_argument("--verify", action="store_true", help="Check rendered pixels instead of timing")
     cli.add_argument("--hardware", action="store_true", help="Verify and count shaders on the GPU")
+    cli.add_argument("--same-host", action="store_true", help="Time both vertex shaders in the candidate DLL")
     args = cli.parse_args()
     if args.hardware and not args.verify:
         cli.error("--hardware needs the verification DLL and --verify")
+    if args.same_host and args.verify:
+        cli.error("--same-host is only for timing")
     if args.exe.with_name("loom_gpui.dll").exists():
         cli.error("An adjacent loom_gpui.dll would shadow both hosts")
     builds = ("verify",) if args.verify else ("base", "candidate")
     digests = set()
-    for build in builds:
+    hosts = ("candidate",) if args.same_host else builds
+    for build in hosts:
         dll = args.hosts / f"desktop-{build}" / "loom_gpui.dll"
         digest = hashlib.sha256(dll.read_bytes()).hexdigest()
         print(dll, digest, flush=True)
         digests.add(digest)
-    if len(digests) != len(builds):
+    if len(digests) != len(hosts):
         cli.error("The hosts are identical")
     args.out.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 270

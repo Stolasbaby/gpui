@@ -2099,7 +2099,23 @@ pub(crate) mod shader_resources {
         let bytes: &'static [u8] = match (module, stage) {
             (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
-            (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
+            (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => {
+                let current: &[u8] = compiled_shader!("opaque_quad_vs");
+                if let Ok(name) = std::env::var("PROBE_OPAQUE_VS") {
+                    let original: &[u8] =
+                        include_bytes!("../../../target/occlusion/reference-vs.cso");
+                    anyhow::ensure!(original != current, "run the switch on the candidate DLL");
+                    let selected = match name.as_str() {
+                        "base" => original,
+                        "candidate" => current,
+                        _ => anyhow::bail!("unknown opaque shader: {name}"),
+                    };
+                    eprintln!("Opaque VS: {name} ({} bytes)", selected.len());
+                    selected
+                } else {
+                    current
+                }
+            }
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
