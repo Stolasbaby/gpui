@@ -33,7 +33,6 @@ def parse_pages(log, hardware):
         if line.startswith("Draw "):
             _, frame, w, h, adapter = line.split(maxsplit=4)
             assert int(frame) == len(draws) + 1
-            assert (adapter != "Microsoft Basic Render Driver") == hardware
             draws.append((w, h, adapter, pages))
             pages = []
     assert draws and not pages
@@ -59,27 +58,45 @@ def invoke(args, scene, build, pair, deadline):
     report = (args.out / f"{scene}-{pair}-{build}.json").resolve()
     result = subprocess.run([EXE, "--bench", scene, "--frames", str(args.frames), "--json", report],
                             cwd=lib, env=env, stderr=subprocess.PIPE, timeout=min(60, deadline - time.monotonic()))
-    if result.returncode or b"mismatch" in result.stderr or not report.exists():
+    report.with_suffix(".log").write_bytes(result.stderr)
+    errors = (b"mismatch", b"CaptureError", b"Loom text:", b"Loom image:", b"panicked at")
+    if result.returncode or any(e in result.stderr for e in errors) or not report.exists():
         raise RuntimeError(f"{scene} exited {result.returncode}: {result.stderr[-1200:]!r}")
+    adapters = [line.split(maxsplit=2) for line in result.stderr.decode(errors="replace").splitlines()
+                if line.startswith("Adapter ")]
+    assert len(adapters) == 1 and adapters[0][1] == ("hardware" if args.hardware else "software"), adapters
+    adapter = adapters[0][2]
     data = json.loads(report.read_bytes())
     times = sorted(data["frameMs"])
     assert data["scenario"] == scene and data["frames"] == args.frames == len(times)
     if args.capture:
-        report.with_suffix(".log").write_bytes(result.stderr)
         draws = parse_pages(result.stderr, args.hardware)
-        assert len(draws) == len(list(folder.glob("*.bgra")))
+        assert all(d[2] == adapter for d in draws)
+        assert result.stderr.count(b"Attempt ") == len(draws)
+        for ext in ("bgra", "layout"):
+            assert {p.name for p in folder.glob(f"*.{ext}")} == {f"{i+1}.{ext}" for i in range(len(draws))}
+        logical = [(w, h, a, [p[:5] + p[7:] for p in pages]) for w, h, a, pages in draws]
+        record = folder / "pages.json"
+        if args.compare:
+            assert record.read_bytes() == json.dumps(logical).encode(), f"{scene}: page mismatch"
+        else:
+            record.write_bytes(json.dumps(logical).encode())
         sizes = [sum(p[6] for p in pages) for *_, pages in draws]
         packed = [sum(p[6] for p in pages if p[3] == "false") for *_, pages in draws]
         used = [sum(p[7] for p in pages if p[3] == "false") for *_, pages in draws]
         tiles = [sum(p[9] for p in pages) for *_, pages in draws]
         return dict(scene=scene, build=build, draws=len(draws), adapter=draws[0][2],
                     peak_bytes=max(sizes), packed_bytes=max(packed), occupied_bytes=max(used),
+                    first_packed=next((n for n in packed if n), 0), last_packed=packed[-1],
+                    peak_dedicated=max(a - b for a, b in zip(sizes, packed)),
+                    subpixel=max(sum(p[6] for p in pages if p[0] == 'Subpixel') for *_, pages in draws),
+                    polychrome=max(sum(p[6] for p in pages if p[0] == 'Polychrome') for *_, pages in draws),
                     peak_keys=max(tiles), peak_pages=max(len(d[3]) for d in draws))
     metrics = dict(mcycles=data["megaCycles"] / args.frames, cpu_ms=data["processMs"] / args.frames,
                    p95_ms=times[math.ceil(len(times) * 0.95) - 1], wall_ms=data["wallMs"],
                    peak_mib=data["peakMegabytes"])
     assert all(math.isfinite(v) and v > 0 for v in metrics.values())
-    return dict(scene=scene, build=build, run=pair, frames=args.frames, **metrics)
+    return dict(scene=scene, build=build, run=pair, frames=args.frames, adapter=adapter, **metrics)
 
 
 def main():

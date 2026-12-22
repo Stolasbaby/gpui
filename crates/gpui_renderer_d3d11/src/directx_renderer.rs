@@ -601,7 +601,10 @@ impl D3D11Renderer {
         }
         self.render(scene, clear_color(background_appearance))?;
         #[cfg(feature = "bench-support")]
-        self.capture_atlas()?;
+        if let Err(error) = self.capture_atlas(scene) {
+            eprintln!("CaptureError {error:#}");
+            return Err(error);
+        }
         self.present()
     }
 

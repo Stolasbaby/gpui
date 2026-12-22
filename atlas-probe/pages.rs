@@ -8,13 +8,30 @@ impl DirectXAtlas {
         ] {
             for page in list.textures.iter().flatten() {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
-                // SAFETY: the texture is live and the output descriptor is writable.
-                unsafe { page.texture.GetDesc(&mut desc) };
-                let bytes =
-                    desc.Width as usize * desc.Height as usize * page.bytes_per_pixel as usize;
-                assert_eq!(page.byte_size, bytes);
-                let used =
-                    page.allocator.allocated_space() as usize * page.bytes_per_pixel as usize;
+                use windows::core::Interface;
+                let [Some(view)] = self.get_texture_view(page.id).unwrap() else {
+                    panic!("missing atlas SRV");
+                };
+                // SAFETY: the live view owns its resource and the output is writable.
+                unsafe {
+                    view.GetResource()
+                        .unwrap()
+                        .cast::<ID3D11Texture2D>()
+                        .unwrap()
+                        .GetDesc(&mut desc)
+                };
+                let bpp = match desc.Format {
+                    DXGI_FORMAT_R8_UNORM => 1,
+                    DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM => 4,
+                    _ => panic!("unexpected page format"),
+                };
+                let bytes = desc.Width as usize * desc.Height as usize * bpp;
+                assert_eq!(self.texture_bytes(page.id), bytes);
+                assert_eq!(page.allocator.iter().count(), page.live_atlas_keys as usize);
+                if !page.dedicated {
+                    assert_eq!(page.allocator.size(), etagere::Size::new(1024, 1024));
+                }
+                let used = page.allocator.allocated_space() as usize * bpp;
                 let rows = page
                     .allocator
                     .iter()

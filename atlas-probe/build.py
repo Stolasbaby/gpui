@@ -10,7 +10,9 @@ import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("name")
-parser.add_argument("--capture", action="store_true")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--capture", action="store_true")
+mode.add_argument("--stress", action="store_true")
 args = parser.parse_args()
 out = Path("target/atlas", args.name)
 if out.exists():
@@ -18,14 +20,26 @@ if out.exists():
 env = dict(os.environ, CARGO_TARGET_DIR=str(Path("target").resolve()),
            CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_PROFILE_RELEASE_LTO="false",
            CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16")
-features = "desktop,gpui_platform/bench-support" if args.capture else "desktop"
-flags = ["--manifest-path", "../Loom-warp/Devkit/gpui/Cargo.toml", "--locked", "--features", features]
+if args.stress:
+    flags = ["--locked", "-p", "gpui_platform", "--features", "bench-support"]
+else:
+    features = "desktop,gpui_platform/bench-support" if args.capture else "desktop"
+    flags = ["--manifest-path", "../Loom-warp/Devkit/gpui/Cargo.toml", "--locked", "--features", features]
 tree = subprocess.check_output(["cargo", "tree", *flags, "-e", "normal,build,dev,features"], env=env)
 if b'feature "test-support"' in tree:
     raise ValueError("Check feature isolation")
-subprocess.run(["cargo", "rustc", *flags, "--release", "--lib", "--crate-type", "cdylib", "-j6", "--quiet"],
-               env=env, check=True)
+if args.stress:
+    import json
+    result = subprocess.check_output(["cargo", "build", *flags, "--release", "--bench", "atlas_pages",
+                                      "--message-format=json-render-diagnostics", "-j6"], env=env)
+    source, = [Path(m["executable"]) for m in map(json.loads, result.splitlines())
+               if m.get("executable") and m["target"]["name"] == "atlas_pages"]
+    name = "atlas_pages.exe"
+else:
+    subprocess.run(["cargo", "rustc", *flags, "--release", "--lib", "--crate-type", "cdylib", "-j6", "--quiet"],
+                   env=env, check=True)
+    source, name = Path("target/release/loom_gpui.dll"), "loom_gpui.dll"
 out.mkdir(parents=True)
-dll = out / "loom_gpui.dll"
-shutil.copyfile("target/release/loom_gpui.dll", dll)
-print(dll, hashlib.sha256(dll.read_bytes()).hexdigest())
+artifact = out / name
+shutil.copyfile(source, artifact)
+print(artifact, hashlib.sha256(artifact.read_bytes()).hexdigest())
