@@ -128,6 +128,12 @@ python crates/warp_probe/desktop.py $exe target/smoke voice-playback --pairs 1 -
 python crates/warp_probe/desktop.py $exe target/quick chat-fling-live --pairs 1 --frames 30
 python crates/warp_probe/desktop.py $exe target/run1 voice-playback chat-selection chat-albums-loading player-morph-glass
 python crates/warp_probe/desktop.py $exe target/run2 chat-fling-live media-grid-fling sticker-grid-fling everything-window
+python crates/warp_probe/desktop.py $exe target/run3 chat-context-menu chat-emoji-wall chat-glass-chrome chat-history-prepend chat-rich-text chat-stream-burst
+python crates/warp_probe/desktop.py $exe target/run4 chatlist-animated-rows chatlist-folders chatlist-hover-sweep chatlist-live chatlist-reorder emoji-picker-fling emoji-search-morph
+python crates/warp_probe/desktop.py $exe target/run5 gift-grid-live media-grid-zoom media-viewer-morph modal-over-list nested-cards profile-parallax push-while-streaming
+python crates/warp_probe/desktop.py $exe target/run6 search-results-fling search-typing sidebar-drag-reflow stories-collapse theme-switch window-resize
+python crates/warp_probe/desktop.py $exe target/recheck-cycles everything-window search-typing emoji-search-morph --pairs 10
+python crates/warp_probe/desktop.py $exe target/recheck-time chat-selection push-while-streaming chat-fling-live --pairs 10
 ```
 
 The driver runs the same executable with each DLL, alternating the order
@@ -137,6 +143,35 @@ after 270 seconds. Each run gets the original JSON from LoomDesktop.
 by the requested frames. They include the work in Loom's 20 settling
 frames, not the 30 warmup frames. `layout_p95_ms` is the 95th percentile
 of the Swift frame callbacks, not the renderer or display latency.
+
+### LoomDesktop results on WARP
+
+[desktop.csv](desktop.csv) combines `run1` through `run6`: four pairs of
+120 frames in each of 34 scenes. [desktop-recheck.csv](desktop-recheck.csv)
+contains ten new pairs for each of six scenes selected after the first run.
+Together these are 392 processes and 47,040 requested frames. The smoke and
+quick runs are excluded. Both series used Windows 11 build 26300 on the
+same i5-10400F as the renderer probe.
+
+For each scene, divide the candidate median by the baseline median. The
+geometric mean of those ratios over the original 34 scenes changed by
+−0.126% for process cycles per requested frame, +0.140% for wall time,
+−0.181% for peak memory and +1.297% for Swift callback p95. In 29 scenes
+the cycle change was under 2% in either direction. These measurements do
+not show an overall application speedup.
+
+The three scenes with cycle changes over 3% were rechecked separately:
+
+| Scene | Initial M cycles/frame (base → candidate) | Recheck M cycles/frame (base → candidate) |
+|---|---:|---:|
+| `everything-window` | 79.184 → 75.838 (−4.2%) | 78.863 → 75.784 (−3.9%) |
+| `search-typing` | 22.614 → 21.747 (−3.8%) | 21.626 → 21.686 (+0.3%) |
+| `emoji-search-morph` | 5.811 → 6.014 (+3.5%) | 5.699 → 5.745 (+0.8%) |
+
+Only `everything-window` repeated the initial effect, with fewer cycles
+in all 14 pairs. Its other counters were mixed: on recheck wall time fell
+0.9%, but process CPU time rose from 25.716 to 27.214 ms per requested
+frame (+5.8%) and Swift callback p95 from 8.275 to 8.570 ms (+3.6%).
 
 ### Untimed comparison in LoomDesktop
 
@@ -161,3 +196,8 @@ if ($scenes.Count -ne 34) { throw 'Check the scenario list' }
 python crates/warp_probe/desktop.py $exe target/check1 $scenes[0..16] --verify --frames 60
 python crates/warp_probe/desktop.py $exe target/check2 $scenes[17..33] --verify --frames 60
 ```
+
+[verify.csv](verify.csv) combines both checks. All 988 actual back buffers
+drawn across the 34 scenarios matched the full redraw byte for byte.
+`frames` counts requested callbacks; `matched` counts verified draws over
+the lifetime of each process, including startup and settling.
