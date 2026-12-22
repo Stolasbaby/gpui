@@ -18,6 +18,8 @@ cli.add_argument('--rounds', type=int, default=20)
 cli.add_argument('--pairs', type=int, default=8)
 cli.add_argument('--hardware', action='store_true')
 args = cli.parse_args()
+if min(args.pairs, args.rounds) < 1:
+    cli.error('Need at least one pair and one round')
 env = os.environ.copy()
 for key in ('PROBE_FRAMES', 'PROBE_COMPARE', 'PROBE_HARDWARE'):
     env.pop(key, None)
@@ -53,10 +55,13 @@ with (root / f'{args.batch}.csv').open('x', newline='') as f:
                     writer = csv.DictWriter(f, fieldnames=list(row))
                     writer.writeheader()
                 writer.writerow(row)
-                results.setdefault((r['case'], r['mode']), {}).setdefault(build, []).append(r)
+                results.setdefault((r['case'], r['mode']), {}).setdefault(build, []).append(row)
             f.flush()
+print('Median of per-process medians:')
 for case, data in results.items():
     def change(metric):
-        a, b = (statistics.median(float(r[metric]) for r in data[h]) for h in args.hosts)
-        return f'{metric} {a/1000:.1f}->{b/1000:.1f} ({b/a-1:+.1%})'
+        a, b = (statistics.median(statistics.median(float(r[metric]) for r in data[h] if r['pair'] == p)
+                                  for p in range(1, args.pairs + 1)) for h in args.hosts)
+        label = 'kcycles' if metric == 'cycles' else metric.replace('_ns', '_us')
+        return f'{label} {a/1000:.1f}->{b/1000:.1f} ({b/a-1:+.1%})'
     print(*case, change('cycles'), change('upload_ns'), change('drained_ns'))

@@ -22,7 +22,7 @@ SCENES = sorted({s for f in (LOOM / "Benchmarks/LoomLayoutBench/Scenes").glob("*
 assert len(SCENES) == 34
 
 
-def parse_pages(log, hardware):
+def parse_pages(log):
     draws = []
     pages = []
     for line in log.decode("utf8", errors="replace").splitlines():
@@ -71,13 +71,15 @@ def invoke(args, scene, build, pair, deadline):
     times = sorted(data["frameMs"])
     assert data["scenario"] == scene and data["frames"] == args.frames == len(times)
     if args.capture:
-        draws = parse_pages(result.stderr, args.hardware)
+        draws = parse_pages(result.stderr)
         video = [tuple(map(int, l.split()[1:])) for l in result.stderr.splitlines() if l.startswith(b'Video ')]
         assert [v[0] for v in video] == (list(range(1, len(draws)+1)) if args.hardware else [])
         assert all(d[2] == adapter for d in draws)
         assert result.stderr.count(b"Attempt ") == len(draws)
         for ext in ("bgra", "layout"):
-            assert {p.name for p in folder.glob(f"*.{ext}")} == {f"{i+1}.{ext}" for i in range(len(draws))}
+            files = {p.name for p in folder.glob(f"*.{ext}")}
+            assert files == {f"{i+1}.{ext}" for i in range(len(draws))}, \
+                f"{scene}: {len(files)} reference {ext} files, {len(draws)} draws"
         logical = [(w, h, a, [p[:5] + p[7:] for p in pages]) for w, h, a, pages in draws]
         record = folder / "pages.json"
         if args.compare:
@@ -116,6 +118,8 @@ def main():
     cli.add_argument("--hardware", action="store_true")
     cli.add_argument("--hosts", nargs=2, default=("before", "after"))
     args = cli.parse_args()
+    if min(args.frames, args.pairs) < 1:
+        cli.error('Need at least one frame and one pair')
     scenes = args.scenes or SCENES
     assert set(scenes) <= set(SCENES) and len(scenes) == len(set(scenes))
     assert not args.compare or args.capture
@@ -146,10 +150,12 @@ def main():
                         print(scene, row["draws"], "draws, peak/packed/occupied KiB:",
                               *(round(row[k] / 1024) for k in ("peak_bytes", "packed_bytes", "occupied_bytes")), flush=True)
                     else:
-                        samples[build].append(row["peak_mib"])
+                        samples[build].append(row)
             if not args.capture:
-                a, b = (statistics.median(samples[build]) for build in builds)
-                print(f"{scene}: {a:.2f} -> {b:.2f} MiB ({b/a - 1:+.2%})", flush=True)
+                def change(metric):
+                    a, b = (statistics.median(r[metric] for r in samples[build]) for build in builds)
+                    return f"{a:.2f} -> {b:.2f} MiB ({b/a - 1:+.2%})"
+                print(f"{scene}: commit {change('commit_mib')}, working set {change('peak_mib')}", flush=True)
 
 
 if __name__ == "__main__":
