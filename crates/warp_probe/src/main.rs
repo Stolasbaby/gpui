@@ -205,11 +205,59 @@ fn compare(
     Ok(())
 }
 
+// Hardware windows render full frames. Use the headless renderer's timestamp
+// and pipeline-statistics queries rather than timing CPU command submission.
+fn hardware(warmup: usize, frames: usize) -> Result<()> {
+    ensure!(std::env::var_os("PROBE_HARDWARE").is_some());
+    let [mut renderer, _, _, mut reference] = Renderer::ring()?;
+    let dimensions = size(DevicePixels(WIDTH), DevicePixels(HEIGHT));
+    renderer.prepare(dimensions)?;
+    reference.prepare(dimensions)?;
+    let sprite = tile(&renderer)?;
+    ensure!(sprite == tile(&reference)?);
+    println!("scene,frames,gpu_median_us,gpu_p95_us,vertices_per_frame,fragments_per_frame");
+    for case in CASES {
+        let scenes: Vec<_> = (0..60).map(|i| frame(case, i, sprite)).collect();
+        for i in 0..warmup {
+            renderer.render_scene(&scenes[i % scenes.len()], dimensions)?;
+        }
+        renderer.take_gpu_stats()?;
+        for i in 0..frames {
+            renderer.render_scene(&scenes[i % scenes.len()], dimensions)?;
+        }
+        let mut stats = renderer.take_gpu_stats()?;
+        ensure!(stats.frame_times.len() == frames, "disjoint GPU timestamp");
+        ensure!(stats.vertex_shader_invocations.len() == frames);
+        ensure!(stats.fragment_shader_invocations.len() == frames);
+        compare(
+            &renderer,
+            &mut reference,
+            &scenes[(frames - 1) % scenes.len()],
+            case,
+            frames - 1,
+        )?;
+        stats.frame_times.sort_unstable();
+        let us = |i: usize| stats.frame_times[i].as_secs_f64() * 1e6;
+        let median = (us((frames - 1) / 2) + us(frames / 2)) * 0.5;
+        let p95 = us((frames * 95).div_ceil(100) - 1);
+        let mean = |v: &[u64]| v.iter().sum::<u64>() as f64 / frames as f64;
+        println!(
+            "{case},{frames},{median:.4},{p95:.4},{:.2},{:.2}",
+            mean(&stats.vertex_shader_invocations),
+            mean(&stats.fragment_shader_invocations)
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mode = std::env::args()
         .nth(1)
         .context("smoke | quick | verify | measure | window")?;
     let (warmup, count, verify) = match mode.as_str() {
+        "gpu-smoke" => return hardware(4, 6),
+        "gpu-quick" => return hardware(30, 60),
+        "gpu" => return hardware(240, 600),
         "window" => return window::run(),
         "smoke" => (4, 6, true),
         "quick" => (8, 30, false),
