@@ -19,7 +19,7 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
-bench-support = ["gpui/bench-support", "headless-renderer"]
+bench-support = ["gpui/bench-support", "headless-renderer", "windows/Win32_System_WindowsProgramming"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
 headless-renderer = ["gpui/headless-renderer"]

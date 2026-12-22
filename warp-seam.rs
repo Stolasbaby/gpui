@@ -21,6 +21,70 @@ impl D3D11Renderer {
         result
     }
 
+    // Replay the actual nonempty window damage without advancing the swap-chain
+    // history. No layout, input, animation step or Present between the two sides.
+    fn replay_warp(&mut self, scene: &Scene, clear: [f32; 4], damage: &Damage) -> Result<()> {
+        use windows::Win32::System::{
+            Threading::GetCurrentProcess, WindowsProgramming::QueryProcessCycleTime,
+        };
+
+        fn cycles() -> Result<u64> {
+            let mut value = 0;
+            // SAFETY: the current-process pseudo-handle and output slot are valid for the call.
+            unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut value)? };
+            Ok(value)
+        }
+
+        anyhow::ensure!(self.gpu_specs()?.is_software_emulated);
+        let raw = WindowBackgroundAppearance::Opaque;
+        let expected = self.read_render_target(raw)?;
+        let device = &self.devices.as_ref().context("missing device")?.device;
+        let mut original =
+            create_vertex_shader(device, include_bytes!("target/occlusion/reference-vs.cso"))?;
+        let area = damage.bounds.area();
+        let sparse = self.supports_sparse_damage() && damage.sparse_regions().is_some();
+        let quads = scene.quads.len();
+        for pair in 0..=4 {
+            for base in [pair % 2 == 1, pair % 2 == 0] {
+                if base {
+                    std::mem::swap(
+                        &mut original,
+                        &mut self.pipelines.opaque_quad_pipeline.vertex,
+                    );
+                }
+                let repeats = if pair == 0 { 1 } else { 4 };
+                let measured = (|| -> Result<_> {
+                    let start = cycles()?;
+                    let now = std::time::Instant::now();
+                    for _ in 0..repeats {
+                        self.render_region(scene, clear, Some(damage))?;
+                        self.flush();
+                    }
+                    self.sync_probe()?;
+                    Ok((now.elapsed().as_nanos(), cycles()? - start))
+                })();
+                if base {
+                    std::mem::swap(
+                        &mut original,
+                        &mut self.pipelines.opaque_quad_pipeline.vertex,
+                    );
+                }
+                let (ns, spent) = measured?;
+                anyhow::ensure!(
+                    self.read_render_target(raw)? == expected,
+                    "WARP replay mismatch"
+                );
+                if pair != 0 {
+                    let shader = if base { "base" } else { "candidate" };
+                    eprintln!(
+                        "WARP replay: {area} {sparse} {quads} {pair} {shader} {repeats} {spent} {ns}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Only in the untimed LoomDesktop verification DLL. Read both images as raw BGRA.
     fn verify_back_buffer(&mut self, scene: &Scene, clear: [f32; 4]) -> Result<()> {
         let specs = self.gpu_specs()?;

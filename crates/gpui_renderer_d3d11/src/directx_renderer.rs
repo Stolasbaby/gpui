@@ -630,6 +630,10 @@ impl D3D11Renderer {
             return Ok(());
         }
         let result = self.render_region(scene, clear_color, Some(&damage));
+        #[cfg(feature = "bench-support")]
+        if result.is_ok() && std::env::var_os("PROBE_WARP_REPLAY").is_some() {
+            self.replay_warp(scene, clear_color, &damage)?;
+        }
         if result.is_err() {
             self.damage.reset();
         }
