@@ -20,6 +20,64 @@ pub struct D3D11HeadlessRenderer {
 }
 
 impl D3D11HeadlessRenderer {
+    #[cfg(feature = "bench-support")]
+    pub fn ring() -> Result<[Self; 4]> {
+        let devices = DirectXDevices::new()?;
+        let make = || -> Result<Self> {
+            let renderer =
+                D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
+            Ok(Self {
+                gpu_frame_profiler: profiler::GpuFrameProfiler::new(
+                    renderer.device_context().clone(),
+                ),
+                renderer,
+            })
+        };
+        let ring = [make()?, make()?, make()?, make()?];
+        let specs = ring[0].renderer.gpu_specs()?;
+        eprintln!(
+            "{} (software: {})",
+            specs.device_name, specs.is_software_emulated
+        );
+        anyhow::ensure!(specs.is_software_emulated == std::env::var_os("PROBE_HARDWARE").is_none());
+        Ok(ring)
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn sync(&self) -> Result<()> {
+        self.renderer.sync_probe()
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn partial(&mut self, scene: &Scene, other: &mut Self) -> Result<()> {
+        self.renderer.swap_outputs(&mut other.renderer);
+        self.renderer.render_changes(scene, CLEAR_COLOR, 3)?;
+        self.renderer.flush();
+        Ok(())
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn pixels(&self) -> Result<gpui::BgraImage> {
+        self.renderer
+            .read_render_target(gpui::WindowBackgroundAppearance::Opaque)
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn reference(&mut self, scene: &Scene) -> Result<gpui::BgraImage> {
+        self.renderer.render_region(scene, CLEAR_COLOR, None)?;
+        self.pixels()
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn window_reference(&mut self, scene: &Scene, clear: [f32; 4]) -> Result<gpui::BgraImage> {
+        self.renderer.render_region(scene, clear, None)?;
+        self.pixels()
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn prepare(&mut self, size: Size<DevicePixels>) -> Result<()> {
+        self.renderer.try_resize(size)
+    }
     /// Creates a renderer on the first adapter that supports GPUI's feature level.
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {

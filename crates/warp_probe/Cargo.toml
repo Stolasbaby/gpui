@@ -1,0 +1,14 @@
+[package]
+name = "warp_probe"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+gpui = {workspace = true, features = ["bench-support"]}
+gpui_renderer_d3d11 = {workspace = true, features = ["bench-support"]}
+anyhow.workspace = true
+windows = {workspace = true, features = ["Win32_System_WindowsProgramming"]}
+
+[lints]
+workspace = true
