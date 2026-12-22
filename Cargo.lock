@@ -6072,6 +6072,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "warp_probe"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+ "gpui_renderer_d3d11",
+ "windows",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

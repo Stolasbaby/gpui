@@ -72,6 +72,7 @@ use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
+include!("../../../warp-seam.rs");
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
@@ -578,6 +579,10 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.render(scene, clear_color(background_appearance))?;
+        #[cfg(feature = "bench-support")]
+        if std::env::var_os("PROBE_COMPARE_FULL").is_some() {
+            self.verify_back_buffer(scene, clear_color(background_appearance))?;
+        }
         self.present()
     }
 
