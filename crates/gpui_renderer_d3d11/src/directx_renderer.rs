@@ -600,6 +600,8 @@ impl D3D11Renderer {
             return Ok(());
         }
         self.render(scene, clear_color(background_appearance))?;
+        #[cfg(feature = "bench-support")]
+        self.capture_atlas()?;
         self.present()
     }
 
@@ -2084,6 +2086,8 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "bench-support")]
+include!("../../../atlas-probe/capture.rs");
 const BUFFER_COUNT: usize = 3;
 
 pub(crate) mod shader_resources {

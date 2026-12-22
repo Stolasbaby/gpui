@@ -1,4 +1,6 @@
 use etagere::AtlasAllocator;
+#[cfg(feature = "bench-support")]
+include!("../../../atlas-probe/pages.rs");
 use std::cell::RefCell;
 use windows::Win32::Graphics::{
     Direct3D11::{

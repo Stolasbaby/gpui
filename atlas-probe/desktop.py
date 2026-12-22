@@ -1,0 +1,134 @@
+"""Run the built-in LoomDesktop scenes with a bounded Windows host comparison."""
+
+import argparse
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import time
+
+
+ROOT = Path("target/atlas")
+LOOM = Path("../Loom-warp")
+EXE = (LOOM / "Devkit/desktop/.build/x86_64-unknown-windows-msvc/release/LoomDesktop.exe").resolve()
+SCENES = sorted({s for f in (LOOM / "Benchmarks/LoomLayoutBench/Scenes").glob("*.swift")
+                 for s in re.findall(r'Scenario\("([\w-]+)"', f.read_text(encoding="utf8"))})
+assert len(SCENES) == 34
+
+
+def parse_pages(log, hardware):
+    draws = []
+    pages = []
+    for line in log.decode("utf8", errors="replace").splitlines():
+        if line.startswith("Page "):
+            _, frame, kind, index, image, dedicated, w, h, size, used, rows, keys = line.split()
+            assert int(frame) == len(draws) + 1
+            pages.append((kind, int(index), image, dedicated, int(w), int(h), int(size),
+                          int(used), int(rows), int(keys)))
+        if line.startswith("Draw "):
+            _, frame, w, h, adapter = line.split(maxsplit=4)
+            assert int(frame) == len(draws) + 1
+            assert (adapter != "Microsoft Basic Render Driver") == hardware
+            draws.append((w, h, adapter, pages))
+            pages = []
+    assert draws and not pages
+    return draws
+
+
+def invoke(args, scene, build, pair, deadline):
+    lib = (ROOT / build).resolve()
+    env = os.environ.copy()
+    for key in ("PROBE_FRAMES", "PROBE_COMPARE", "PROBE_HARDWARE"):
+        env.pop(key, None)
+    if args.hardware:
+        env["PROBE_HARDWARE"] = "1"
+    env["PATH"] = str(lib) + os.pathsep + env["PATH"]
+    if args.capture:
+        folder = (ROOT / args.references / scene).resolve()
+        if args.compare:
+            assert folder.is_dir()
+            env["PROBE_COMPARE"] = "1"
+        else:
+            folder.mkdir(parents=True)
+        env["PROBE_FRAMES"] = str(folder)
+    report = (args.out / f"{scene}-{pair}-{build}.json").resolve()
+    result = subprocess.run([EXE, "--bench", scene, "--frames", str(args.frames), "--json", report],
+                            cwd=lib, env=env, stderr=subprocess.PIPE, timeout=min(60, deadline - time.monotonic()))
+    if result.returncode or b"mismatch" in result.stderr or not report.exists():
+        raise RuntimeError(f"{scene} exited {result.returncode}: {result.stderr[-1200:]!r}")
+    data = json.loads(report.read_bytes())
+    times = sorted(data["frameMs"])
+    assert data["scenario"] == scene and data["frames"] == args.frames == len(times)
+    if args.capture:
+        report.with_suffix(".log").write_bytes(result.stderr)
+        draws = parse_pages(result.stderr, args.hardware)
+        assert len(draws) == len(list(folder.glob("*.bgra")))
+        sizes = [sum(p[6] for p in pages) for *_, pages in draws]
+        packed = [sum(p[6] for p in pages if p[3] == "false") for *_, pages in draws]
+        used = [sum(p[7] for p in pages if p[3] == "false") for *_, pages in draws]
+        tiles = [sum(p[9] for p in pages) for *_, pages in draws]
+        return dict(scene=scene, build=build, draws=len(draws), adapter=draws[0][2],
+                    peak_bytes=max(sizes), packed_bytes=max(packed), occupied_bytes=max(used),
+                    peak_keys=max(tiles), peak_pages=max(len(d[3]) for d in draws))
+    metrics = dict(mcycles=data["megaCycles"] / args.frames, cpu_ms=data["processMs"] / args.frames,
+                   p95_ms=times[math.ceil(len(times) * 0.95) - 1], wall_ms=data["wallMs"],
+                   peak_mib=data["peakMegabytes"])
+    assert all(math.isfinite(v) and v > 0 for v in metrics.values())
+    return dict(scene=scene, build=build, run=pair, frames=args.frames, **metrics)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("batch")
+    cli.add_argument("scenes", nargs="*")
+    cli.add_argument("--frames", type=int, default=120)
+    cli.add_argument("--pairs", type=int, default=4)
+    cli.add_argument("--capture", help="Name of a host built with bench-support")
+    cli.add_argument("--references", default="reference")
+    cli.add_argument("--compare", action="store_true")
+    cli.add_argument("--hardware", action="store_true")
+    cli.add_argument("--hosts", nargs=2, default=("base", "candidate"))
+    args = cli.parse_args()
+    scenes = args.scenes or SCENES
+    assert set(scenes) <= set(SCENES) and len(scenes) == len(set(scenes))
+    assert not args.compare or args.capture
+    assert EXE.exists() and not EXE.with_name("loom_gpui.dll").exists()
+    builds = [args.capture] if args.capture else args.hosts
+    hashes = set()
+    for build in builds:
+        digest = hashlib.sha256((ROOT / build / "loom_gpui.dll").read_bytes()).hexdigest()
+        print(build, digest, flush=True)
+        hashes.add(digest)
+    assert len(hashes) == len(builds)
+    args.out = ROOT / args.batch
+    args.out.mkdir(parents=True)
+    deadline = time.monotonic() + 270
+    with (args.out / "results.csv").open("x", newline="", encoding="utf8") as f:
+        writer = None
+        for scene in scenes:
+            samples = {b: [] for b in builds}
+            for pair in range(1, 2 if args.capture else args.pairs + 1):
+                for build in builds if pair % 2 else reversed(builds):
+                    row = invoke(args, scene, build, pair, deadline)
+                    if writer is None:
+                        writer = csv.DictWriter(f, fieldnames=list(row))
+                        writer.writeheader()
+                    writer.writerow(row)
+                    f.flush()
+                    if args.capture:
+                        print(scene, row["draws"], "draws, peak/packed/occupied KiB:",
+                              *(round(row[k] / 1024) for k in ("peak_bytes", "packed_bytes", "occupied_bytes")), flush=True)
+                    else:
+                        samples[build].append(row["peak_mib"])
+            if not args.capture:
+                a, b = (statistics.median(samples[build]) for build in builds)
+                print(f"{scene}: {a:.2f} -> {b:.2f} MiB ({b/a - 1:+.2%})", flush=True)
+
+
+if __name__ == "__main__":
+    main()
