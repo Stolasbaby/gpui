@@ -1,4 +1,27 @@
 impl D3D11Renderer {
+    fn video_usage(&self, draw: usize) -> Result<()> {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3,
+        };
+        use windows::core::Interface;
+        let adapter: IDXGIAdapter3 = self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .adapter
+            .cast()?;
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let mut other = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: output descriptors are writable and the renderer owns the adapter.
+        unsafe {
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)?;
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut other)?;
+        }
+        eprintln!("Video {draw} {} {}", local.CurrentUsage, other.CurrentUsage);
+        Ok(())
+    }
+
     fn capture_atlas(&self, scene: &Scene) -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static DRAW: AtomicUsize = AtomicUsize::new(0);
@@ -9,6 +32,9 @@ impl D3D11Renderer {
         eprintln!("Attempt {draw}");
         let specs = self.gpu_specs()?;
         anyhow::ensure!(specs.is_software_emulated == std::env::var_os("PROBE_HARDWARE").is_none());
+        if !specs.is_software_emulated {
+            self.video_usage(draw)?;
+        }
         let image = self.read_render_target(WindowBackgroundAppearance::Opaque)?;
         let file = std::path::Path::new(&folder).join(format!("{draw}.bgra"));
         let layout_file = file.with_extension("layout");

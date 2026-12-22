@@ -9,8 +9,9 @@ import os
 from pathlib import Path
 import re
 import statistics
-import subprocess
 import time
+
+from commit import launch
 
 
 ROOT = Path("target/atlas")
@@ -56,8 +57,8 @@ def invoke(args, scene, build, pair, deadline):
             folder.mkdir(parents=True)
         env["PROBE_FRAMES"] = str(folder)
     report = (args.out / f"{scene}-{pair}-{build}.json").resolve()
-    result = subprocess.run([EXE, "--bench", scene, "--frames", str(args.frames), "--json", report],
-                            cwd=lib, env=env, stderr=subprocess.PIPE, timeout=min(60, deadline - time.monotonic()))
+    result, commit = launch([EXE, "--bench", scene, "--frames", str(args.frames), "--json", report],
+                            cwd=lib, env=env, timeout=min(60, deadline - time.monotonic()))
     report.with_suffix(".log").write_bytes(result.stderr)
     errors = (b"mismatch", b"CaptureError", b"Loom text:", b"Loom image:", b"panicked at")
     if result.returncode or any(e in result.stderr for e in errors) or not report.exists():
@@ -71,6 +72,8 @@ def invoke(args, scene, build, pair, deadline):
     assert data["scenario"] == scene and data["frames"] == args.frames == len(times)
     if args.capture:
         draws = parse_pages(result.stderr, args.hardware)
+        video = [tuple(map(int, l.split()[1:])) for l in result.stderr.splitlines() if l.startswith(b'Video ')]
+        assert [v[0] for v in video] == (list(range(1, len(draws)+1)) if args.hardware else [])
         assert all(d[2] == adapter for d in draws)
         assert result.stderr.count(b"Attempt ") == len(draws)
         for ext in ("bgra", "layout"):
@@ -86,6 +89,8 @@ def invoke(args, scene, build, pair, deadline):
         used = [sum(p[7] for p in pages if p[3] == "false") for *_, pages in draws]
         tiles = [sum(p[9] for p in pages) for *_, pages in draws]
         return dict(scene=scene, build=build, draws=len(draws), adapter=draws[0][2],
+                    local_peak=max((v[1] for v in video), default=''),
+                    nonlocal_peak=max((v[2] for v in video), default=''),
                     peak_bytes=max(sizes), packed_bytes=max(packed), occupied_bytes=max(used),
                     first_packed=next((n for n in packed if n), 0), last_packed=packed[-1],
                     peak_dedicated=max(a - b for a, b in zip(sizes, packed)),
@@ -94,7 +99,7 @@ def invoke(args, scene, build, pair, deadline):
                     peak_keys=max(tiles), peak_pages=max(len(d[3]) for d in draws))
     metrics = dict(mcycles=data["megaCycles"] / args.frames, cpu_ms=data["processMs"] / args.frames,
                    p95_ms=times[math.ceil(len(times) * 0.95) - 1], wall_ms=data["wallMs"],
-                   peak_mib=data["peakMegabytes"])
+                   peak_mib=data["peakMegabytes"], commit_mib=commit / 2**20)
     assert all(math.isfinite(v) and v > 0 for v in metrics.values())
     return dict(scene=scene, build=build, run=pair, frames=args.frames, adapter=adapter, **metrics)
 
@@ -109,7 +114,7 @@ def main():
     cli.add_argument("--references", default="reference")
     cli.add_argument("--compare", action="store_true")
     cli.add_argument("--hardware", action="store_true")
-    cli.add_argument("--hosts", nargs=2, default=("base", "candidate"))
+    cli.add_argument("--hosts", nargs=2, default=("before", "after"))
     args = cli.parse_args()
     scenes = args.scenes or SCENES
     assert set(scenes) <= set(SCENES) and len(scenes) == len(set(scenes))
