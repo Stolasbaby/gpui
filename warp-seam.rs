@@ -7,22 +7,47 @@ impl D3D11Renderer {
         scene: &Scene,
         clear: [f32; 4],
     ) -> Result<gpui::BgraImage> {
+        self.baseline_draw(scene, clear)?;
+        self.read_render_target(WindowBackgroundAppearance::Opaque)
+    }
+
+    fn baseline_draw(&mut self, scene: &Scene, clear: [f32; 4]) -> Result<()> {
         let device = &self.devices.as_ref().context("missing devices")?.device;
         let old =
             create_vertex_shader(device, include_bytes!("target/occlusion/reference-vs.cso"))?;
         let current = std::mem::replace(&mut self.pipelines.opaque_quad_pipeline.vertex, old);
         let result = self.render_region(scene, clear, None);
         self.pipelines.opaque_quad_pipeline.vertex = current;
-        result?;
-        self.read_render_target(WindowBackgroundAppearance::Opaque)
+        result
     }
 
     // Only in the untimed LoomDesktop verification DLL. Read both images as raw BGRA.
     fn verify_back_buffer(&mut self, scene: &Scene, clear: [f32; 4]) -> Result<()> {
         let specs = self.gpu_specs()?;
-        anyhow::ensure!(specs.is_software_emulated, "expected WARP");
+        anyhow::ensure!(specs.is_software_emulated == std::env::var_os("PROBE_HARDWARE").is_none());
         let raw = WindowBackgroundAppearance::Opaque;
         let actual = self.read_render_target(raw)?;
+        if !specs.is_software_emulated {
+            // Count both full draws of this exact window scene. Query creation,
+            // synchronization and readback make this unsuitable for timing.
+            let (v0, p0) = crate::headless::count_frame(self, |r| r.baseline_draw(scene, clear))?;
+            anyhow::ensure!(
+                self.read_render_target(raw)? == actual,
+                "hardware baseline mismatch"
+            );
+            let (v1, p1) =
+                crate::headless::count_frame(self, |r| r.render_region(scene, clear, None))?;
+            anyhow::ensure!(
+                self.read_render_target(raw)? == actual,
+                "hardware replay mismatch"
+            );
+            anyhow::ensure!(v0 == v1, "different vertex count");
+            eprintln!(
+                "Hardware matched: {}x{} {v0} {p0} {p1} {}",
+                self.width, self.height, specs.device_name
+            );
+            return Ok(());
+        }
         let expected = self.baseline_frame(scene, clear)?;
         if actual != expected {
             let at = actual

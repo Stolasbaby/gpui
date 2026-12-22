@@ -154,6 +154,24 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
 }
 
 #[cfg(feature = "bench-support")]
+pub(crate) fn count_frame(
+    renderer: &mut D3D11Renderer,
+    draw: impl FnOnce(&mut D3D11Renderer) -> Result<()>,
+) -> Result<(u64, u64)> {
+    let mut profiler = profiler::GpuFrameProfiler::new(renderer.device_context().clone());
+    let frame = profiler.begin_frame()?;
+    draw(renderer)?;
+    profiler.end_frame(frame)?;
+    let stats = profiler.take_stats()?;
+    anyhow::ensure!(stats.vertex_shader_invocations.len() == 1);
+    anyhow::ensure!(stats.fragment_shader_invocations.len() == 1);
+    Ok((
+        stats.vertex_shader_invocations[0],
+        stats.fragment_shader_invocations[0],
+    ))
+}
+
+#[cfg(feature = "bench-support")]
 mod profiler {
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
