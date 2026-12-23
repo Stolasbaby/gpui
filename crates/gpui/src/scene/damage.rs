@@ -389,7 +389,59 @@ fn sprite_region(
     mask: &ContentMask<ScaledPixels>,
     transformation: &TransformationMatrix,
 ) -> DamageRegion {
-    DamageRegion::painted(&transformation.transform_bounds(*bounds), mask)
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    let [tx, ty] = transformation.translation;
+    let x = bounds.origin.x.0 as f64;
+    let y = bounds.origin.y.0 as f64;
+    let width = bounds.size.width.0 as f64;
+    let height = bounds.size.height.0 as f64;
+    let corners = [
+        (x, y),
+        (x + width, y),
+        (x, y + height),
+        (x + width, y + height),
+    ]
+    .map(|(x, y)| {
+        (
+            xx as f64 * x + xy as f64 * y + tx as f64,
+            yx as f64 * x + yy as f64 * y + ty as f64,
+        )
+    });
+    let left = corners
+        .iter()
+        .map(|corner| corner.0)
+        .fold(f64::INFINITY, f64::min);
+    let right = corners
+        .iter()
+        .map(|corner| corner.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let top = corners
+        .iter()
+        .map(|corner| corner.1)
+        .fold(f64::INFINITY, f64::min);
+    let bottom = corners
+        .iter()
+        .map(|corner| corner.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if [left, top, right, bottom]
+        .iter()
+        .any(|edge| !edge.is_finite())
+    {
+        return DamageRegion::painted(&transformation.transform_bounds(*bounds), mask);
+    }
+    let left = left.max(mask.bounds.left().0 as f64);
+    let top = top.max(mask.bounds.top().0 as f64);
+    let right = right.min(mask.bounds.right().0 as f64);
+    let bottom = bottom.min(mask.bounds.bottom().0 as f64);
+    if left >= right || top >= bottom {
+        return DamageRegion::default();
+    }
+    DamageRegion {
+        left: left.floor() as i32 - 1,
+        top: top.floor() as i32 - 1,
+        right: right.ceil() as i32 + 1,
+        bottom: bottom.ceil() as i32 + 1,
+    }
 }
 
 fn key(seed: u64, primitive: &impl Hash) -> u64 {
@@ -799,6 +851,26 @@ mod tests {
             ..turned
         };
         assert!(sprite_region(&bounds, &mask, &outside).is_empty());
+    }
+
+    #[test]
+    fn sprite_damage_keeps_the_edge_after_a_large_reflection() {
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            crate::size(ScaledPixels(8192.), ScaledPixels(16.)),
+        );
+        let mask = ContentMask {
+            bounds: Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                crate::size(ScaledPixels(64.), ScaledPixels(64.)),
+            ),
+        };
+        let reflected = TransformationMatrix {
+            rotation_scale: [[-8192., 0.], [0., 1.]],
+            translation: [10., 0.],
+        };
+        let damage = sprite_region(&bounds, &mask, &reflected);
+        assert!(damage.left <= 9 && damage.right >= 10);
     }
 
     #[test]
