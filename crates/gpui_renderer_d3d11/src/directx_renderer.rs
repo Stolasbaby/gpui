@@ -15,7 +15,8 @@ use gpui::{
     Edges, FrameDamage, FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite,
     PaintSurface, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
     PolychromeSprite, PrimitiveBatch, Quad, Rgba, ScaledPixels, Scene, Shadow, Size,
-    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    SubpixelSprite, TransformationMatrix, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 use itertools::Either;
@@ -191,6 +192,89 @@ struct DirectXRenderPipelines {
     poly_sprites: PipelineState<PolychromeSprite>,
 }
 
+fn transformed_intersects(
+    bounds: Bounds<ScaledPixels>,
+    transformation: TransformationMatrix,
+    damage: Bounds<f32>,
+) -> bool {
+    let [[xx, xy], [yx, yy]] = transformation.rotation_scale;
+    let [tx, ty] = transformation.translation;
+    let values = [
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.size.width.0,
+        bounds.size.height.0,
+        xx,
+        xy,
+        yx,
+        yy,
+        tx,
+        ty,
+    ];
+    if values.iter().any(|value| !value.is_finite()) {
+        return true;
+    }
+    let x = bounds.origin.x.0 as f64;
+    let y = bounds.origin.y.0 as f64;
+    let width = bounds.size.width.0 as f64;
+    let height = bounds.size.height.0 as f64;
+    let corners = [
+        (x, y),
+        (x + width, y),
+        (x, y + height),
+        (x + width, y + height),
+    ];
+    let transformed = corners.map(|(x, y)| {
+        (
+            xx as f64 * x + xy as f64 * y + tx as f64,
+            yx as f64 * x + yy as f64 * y + ty as f64,
+        )
+    });
+    let left = transformed
+        .iter()
+        .map(|corner| corner.0)
+        .fold(f64::INFINITY, f64::min);
+    let right = transformed
+        .iter()
+        .map(|corner| corner.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let top = transformed
+        .iter()
+        .map(|corner| corner.1)
+        .fold(f64::INFINITY, f64::min);
+    let bottom = transformed
+        .iter()
+        .map(|corner| corner.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    left < damage.right() as f64
+        && right > damage.left() as f64
+        && top < damage.bottom() as f64
+        && bottom > damage.top() as f64
+}
+
+fn outside_damage(bounds: Bounds<ScaledPixels>, damage: &Bounds<f32>) -> bool {
+    bounds.top().0 >= damage.bottom()
+        || bounds.bottom().0 <= damage.top()
+        || bounds.left().0 >= damage.right()
+        || bounds.right().0 <= damage.left()
+}
+
+fn transformed_visible(
+    bounds: Bounds<ScaledPixels>,
+    mask: ContentMask<ScaledPixels>,
+    transformation: TransformationMatrix,
+    rects: &[Bounds<f32>],
+) -> bool {
+    rects.iter().any(|rect| {
+        !outside_damage(mask.bounds, rect)
+            && if transformation.is_unit() {
+                !outside_damage(bounds, rect)
+            } else {
+                transformed_intersects(bounds, transformation, *rect)
+            }
+    })
+}
+
 /// The instances and draw ranges for one partial redraw. Keep the original batch order
 /// and texture IDs, but index each range into the array that will actually be uploaded.
 #[derive(Default)]
@@ -218,13 +302,7 @@ impl<'a> PartialFrame<'a> {
             rects.iter().any(|rect| {
                 // Reject only known separations. With a NaN edge, clip_to_mask
                 // can still use the finite edge of the other rectangle.
-                let outside = |b: Bounds<ScaledPixels>| {
-                    b.top().0 >= rect.bottom()
-                        || b.bottom().0 <= rect.top()
-                        || b.left().0 >= rect.right()
-                        || b.right().0 <= rect.left()
-                };
-                !outside(bounds) && !outside(mask.bounds)
+                !outside_damage(bounds, rect) && !outside_damage(mask.bounds, rect)
             })
         };
         let mut frame = Self::default();
@@ -250,13 +328,13 @@ impl<'a> PartialFrame<'a> {
                     &scene.monochrome_sprites,
                     &mut frame.monochrome_sprites,
                     range,
-                    |s| visible(s.transformation.transform_bounds(s.bounds), s.content_mask),
+                    |s| transformed_visible(s.bounds, s.content_mask, s.transformation, rects),
                 ),
                 PrimitiveBatch::SubpixelSprites { range, .. } => compact_batch(
                     &scene.subpixel_sprites,
                     &mut frame.subpixel_sprites,
                     range,
-                    |s| visible(s.transformation.transform_bounds(s.bounds), s.content_mask),
+                    |s| transformed_visible(s.bounds, s.content_mask, s.transformation, rects),
                 ),
                 PrimitiveBatch::PolychromeSprites { range, .. } => compact_batch(
                     &scene.polychrome_sprites,
@@ -408,6 +486,9 @@ fn solid_fill(quad: &Quad) -> SolidFill {
     };
     let clip = quad.bounds.intersect(&quad.content_mask.bounds);
     let edges = [clip.left(), clip.top(), clip.right(), clip.bottom()].map(|edge| edge.as_f32());
+    if edges.iter().any(|edge| !edge.is_finite()) {
+        return SolidFill::Uncertain;
+    }
     let is_shaped =
         quad.corner_radii != Corners::default() || quad.border_widths != Edges::default();
     let [left, top, right, bottom] = if is_shaped {
@@ -2847,11 +2928,9 @@ mod tests {
         assert!(matches!(&frame.batches[..], [PrimitiveBatch::Quads(range)] if *range == (0..3)));
     }
 
-    #[test]
-    fn partial_redraw_keeps_transformed_sprites_and_shadow_blur_in_paint_order() -> Result<()> {
+    fn glyph_tiles(renderer: &D3D11Renderer) -> Result<(gpui::AtlasTile, gpui::AtlasTile)> {
         use gpui::{AtlasKey, FontId, GlyphId, RenderGlyphParams, point, px, size};
 
-        let mut renderer = test_renderer(256, 64)?;
         let glyph = |subpixel_rendering| {
             let key = AtlasKey::Glyph(RenderGlyphParams {
                 font_id: FontId(0),
@@ -2874,8 +2953,15 @@ mod tests {
                 })?
                 .context("glyph tile")
         };
-        let mono = glyph(false)?;
-        let subpixel = glyph(true)?;
+        Ok((glyph(false)?, glyph(true)?))
+    }
+
+    #[test]
+    fn partial_redraw_keeps_transformed_sprites_and_shadow_blur_in_paint_order() -> Result<()> {
+        use gpui::{point, px, size};
+
+        let mut renderer = test_renderer(256, 64)?;
+        let (mono, subpixel) = glyph_tiles(&renderer)?;
         let make_scene = |color| -> Result<Scene> {
             let mut scene = Scene::default();
             for x in [8.0, 100.0, 200.0] {
@@ -3006,6 +3092,70 @@ mod tests {
         };
         renderer.render_changes(&make_scene(gpui::red()), TEST_CLEAR_COLOR, 1)?;
         let scene = make_scene(gpui::blue());
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+        assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_redraw_keeps_the_right_edge_of_reflected_sprites() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let (mono, subpixel) = glyph_tiles(&renderer)?;
+        let mut scene = Scene::default();
+        // Changing this quad clears column 9. The sprites reach x = 10, but
+        // adding the transformed width back to the left edge gives 8 in f32.
+        scene.insert_primitive(solid_quad(10.0, 4.0, 16.0, 36.0, gpui::red()));
+        let transformation = TransformationMatrix {
+            rotation_scale: [[-8192.0, 0.0], [0.0, 1.0]],
+            translation: [10.0, 0.0],
+        };
+        let content_mask = ContentMask {
+            bounds: scaled_bounds(0.0, 0.0, 64.0, 64.0),
+        };
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: mono,
+            bounds: scaled_bounds(0.0, 4.0, 8192.0, 16.0),
+            content_mask,
+            color: gpui::green(),
+            transformation,
+        });
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: subpixel,
+            bounds: scaled_bounds(0.0, 24.0, 8192.0, 16.0),
+            content_mask,
+            color: gpui::white(),
+            transformation,
+        });
+        scene.finish();
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        scene.quads[0].background = gpui::blue().into();
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+        assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_redraw_keeps_an_opaque_quad_with_an_indeterminate_mask_origin() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(4.0, 4.0, 16.0, 16.0, gpui::red()));
+        let mut overlay = solid_quad(8.0, 8.0, 16.0, 16.0, gpui::green());
+        overlay.content_mask.bounds.origin.x = ScaledPixels(f32::NAN);
+        scene.insert_primitive(overlay);
+        // This half-pixel edge forces the solid draw on a full frame, but
+        // the quad is outside the partial redraw.
+        scene.insert_primitive(solid_quad(40.5, 8.0, 16.0, 16.0, gpui::white()));
+        scene.finish();
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        scene.quads[0].background = gpui::blue().into();
         renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
         let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
         renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
