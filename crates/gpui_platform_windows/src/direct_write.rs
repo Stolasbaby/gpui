@@ -876,12 +876,16 @@ impl DirectWriteState {
             let mut utf8_offset = 0usize;
             let mut utf16_offset = 0u32;
             let mut requested_fonts = SmallVec::<[(u32, FontId); 4]>::new();
-            let first_run = &font_runs[0];
             let shared_font = font_runs.len() > 1
                 && font_runs
                     .iter()
-                    .all(|run| run.font_id == first_run.font_id && run.len != 0)
+                    .all(|run| run.font_id == font_runs[0].font_id && run.len != 0)
                 && font_runs.iter().map(|run| run.len).sum::<usize>() == text.len();
+            // Align run boundaries before converting them to UTF-16 so typography, fallback
+            // and the renderer agree. This can empty a run without changing the shared font.
+            let aligned_runs = grapheme_aligned_runs(text, font_runs);
+            let font_runs = aligned_runs.as_ref();
+            let first_run = &font_runs[0];
             let base_font = &self.fonts[first_run.font_id.0];
             let base_weight = base_font.font_face.GetWeight();
             let base_style = base_font.font_face.GetStyle();
@@ -2818,6 +2822,44 @@ fn is_line_separator(character: char) -> bool {
     )
 }
 
+/// DirectWrite gets alternating font sizes to break ligatures at decoration changes. A size
+/// change inside a grapheme also detaches marks and splits emoji. Move such a boundary to
+/// the end of the grapheme, stopping at any actual change of font.
+fn grapheme_aligned_runs<'a>(text: &str, runs: &'a [FontRun]) -> Cow<'a, [FontRun]> {
+    let mut aligned = Cow::Borrowed(runs);
+    if runs.len() < 2 || text.is_ascii() {
+        return aligned;
+    }
+
+    let mut boundaries = text.grapheme_indices(true).map(|(i, _)| i).peekable();
+    let mut previous = None::<usize>;
+    let mut start = 0;
+    for (i, run) in runs.iter().enumerate() {
+        if run.len == 0 {
+            continue;
+        }
+        if let Some(previous) = previous
+            && runs[previous].font_id == run.font_id
+        {
+            while boundaries.next_if(|&i| i < start).is_some() {}
+            let end = boundaries.peek().copied().unwrap_or(text.len());
+            if end > start {
+                let moved = (end - start).min(run.len);
+                let aligned = aligned.to_mut();
+                aligned[previous].len += moved;
+                aligned[i].len -= moved;
+            }
+        }
+        // If this run was entirely inside a grapheme, its next mark still belongs to the
+        // previous nonempty run. `start` always advances by the original length.
+        if aligned[i].len != 0 {
+            previous = Some(i);
+        }
+        start += run.len;
+    }
+    aligned
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3983,6 +4025,67 @@ mod tests {
         ] {
             assert!(!super::has_emoji_presentation(text), "{text:?}");
         }
+    }
+
+    #[test]
+    fn decorations_do_not_split_segoe_ui_clusters() -> Result<()> {
+        let fonts = DirectWriteTextSystem::new()?;
+        let font_id = fonts.font_id(&gpui::font("Segoe UI"))?;
+        let run = |len| FontRun { len, font_id };
+        let consolas = fonts.font_id(&gpui::font("Consolas"))?;
+        let other = |len| FontRun {
+            len,
+            font_id: consolas,
+        };
+        for (prefix, suffix) in [("Ж", "z"), ("א", "ב")] {
+            for cluster in [
+                "👍🏽",
+                "👩‍💻",
+                "👨‍👩‍👧‍👦",
+                "1️⃣",
+                "⭐️",
+                "e\u{301}",
+                "ب\u{64e}",
+                "नि",
+                "क्षि",
+            ] {
+                let text = format!("{prefix}{cluster}{suffix}");
+                let shape = |runs: &[FontRun]| {
+                    let line = fonts.layout_line(&text, px(16.), runs);
+                    let glyphs = line
+                        .runs
+                        .iter()
+                        .flat_map(|run| {
+                            run.glyphs
+                                .iter()
+                                .map(|g| (run.font_id, g.index, g.id, g.is_emoji, g.position))
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(!glyphs.is_empty(), "{text:?}");
+                    (line.width, glyphs)
+                };
+                let expected = shape(&[run(prefix.len() + cluster.len()), run(suffix.len())]);
+                for (offset, _) in cluster.char_indices().skip(1) {
+                    let split = prefix.len() + offset;
+                    let actual = shape(&[run(split), run(text.len() - split)]);
+                    assert_eq!(actual, expected, "{text:?} split at {split}");
+                }
+                // Several decorations can start inside one cluster. An empty run of a
+                // different font between them has no text to shape.
+                let mut chars = cluster.chars();
+                let mut runs = vec![run(prefix.len() + chars.next().unwrap().len_utf8())];
+                for ch in chars {
+                    runs.push(other(0));
+                    runs.push(run(ch.len_utf8()));
+                }
+                runs.push(run(suffix.len()));
+                assert_eq!(shape(&runs), expected, "{text:?} split at every character");
+            }
+        }
+        // A real change of font still applies to the mark.
+        let mixed = fonts.layout_line("x\u{301}", px(16.), &[run(1), other(2)]);
+        assert_eq!(mixed.font_id_for_index(1), Some(consolas));
+        Ok(())
     }
 
     #[test]

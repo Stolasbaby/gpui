@@ -550,7 +550,8 @@ fn macron_rises_over_a_capital_letter() -> Result<()> {
 #[test]
 fn combining_marks_are_positioned_over_their_base() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
-    let layout = layout_text(&*text_system, "v\u{0304}v")?;
+    let text = "v\u{0304}v";
+    let layout = layout_text(&*text_system, text)?;
     let glyphs = layout
         .runs
         .iter()
@@ -566,6 +567,28 @@ fn combining_marks_are_positioned_over_their_base() -> Result<()> {
         "combining mark positioned after its base: mark.x={:?}, next.x={:?}",
         mark.x,
         next.x
+    );
+
+    // A highlight can end after the v, before its macron.
+    let window = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let run = |len, color| TextRun {
+        len,
+        font: font("IBM Plex Sans"),
+        color,
+        ..Default::default()
+    };
+    let runs = [run(1, gpui::red()), run(text.len() - 1, gpui::black())];
+    let highlighted = window.shape_line(text.into(), layout.font_size, &runs, None);
+    let highlighted_mark = highlighted
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .nth(1)
+        .context("missing macron after highlighting the v")?;
+    let offset = highlighted_mark.position - mark;
+    assert!(
+        offset.x.abs() < px(0.01) && offset.y.abs() < px(0.01),
+        "highlighting the v moved its macron by {offset:?}"
     );
     Ok(())
 }
@@ -1988,6 +2011,13 @@ fn ligatures_break_between_font_runs() -> Result<()> {
     );
     let ligature = glyphs(">>", &[(lilex, 2)]);
     assert_ne!(ligature, [greater_than; 2], ">> in one run");
+    // Only the boundary inside the accented letter can move. The one between the two
+    // greater-than signs must still break their ligature.
+    let styled = glyphs(
+        "e\u{301}>>",
+        &[(lilex, 1), (lilex, "\u{301}>".len()), (lilex, 1)],
+    );
+    assert!(styled.ends_with(&[greater_than; 2]), "{styled:?}");
     assert_eq!(
         glyphs(">>>", &[(lilex, 2), (lilex, 1)]),
         [&ligature[..], &[greater_than]].concat()
