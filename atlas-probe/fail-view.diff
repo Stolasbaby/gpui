@@ -1,0 +1,53 @@
+diff --git a/crates/gpui_renderer_d3d11/src/directx_atlas.rs b/crates/gpui_renderer_d3d11/src/directx_atlas.rs
+--- a/crates/gpui_renderer_d3d11/src/directx_atlas.rs
++++ b/crates/gpui_renderer_d3d11/src/directx_atlas.rs
+@@ -410,4 +410,9 @@
+ }
+
++#[cfg(test)]
++std::thread_local! {
++    static FAIL_SRV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
+ impl AtlasBacking {
+     fn new(
+@@ -439,4 +444,6 @@
+             device.CreateTexture2D(&texture_desc, None, Some(&mut texture))?;
+             let texture = texture.context("CreateTexture2D returned no atlas texture")?;
++            #[cfg(test)]
++            anyhow::ensure!(!FAIL_SRV.replace(false), "injected SRV error");
+             device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+             let view = view.context("CreateShaderResourceView returned no atlas view")?;
+@@ -555,6 +562,21 @@
+         assert!(result.is_err());
+         assert!(atlas.take_changes().is_empty());
+         assert_eq!(atlas.texture_bytes(first.texture_id), before);
++        let view = atlas.get_texture_view(first.texture_id);
++        FAIL_SRV.set(true);
++        let failed = atlas.get_or_insert_with(next.clone(), &mut || {
++            Ok(Some((size, Cow::Borrowed(&bytes))))
++        });
++        assert_eq!(failed.unwrap_err().to_string(), "injected SRV error");
++        assert!(atlas.take_changes().is_empty());
++        assert_eq!(atlas.texture_bytes(first.texture_id), before);
++        assert_eq!(atlas.get_texture_view(first.texture_id), view);
++        {
++            let state = atlas.state.borrow();
++            let page = state.backend.texture(first.texture_id).unwrap();
++            assert_eq!(page.live_atlas_keys, 2);
++            assert_eq!(page.allocator.iter().count(), 2);
++        }
+         let tile = atlas
+             .get_or_insert_with(next, &mut || Ok(Some((size, Cow::Borrowed(&bytes)))))?
+             .expect("missing replacement tile");
+@@ -567,4 +589,10 @@
+         }
+         assert_eq!(atlas.texture_bytes(tile.texture_id), 0);
++        FAIL_SRV.set(true);
++        let failed = atlas.get_or_insert_with(key("reused"), &mut || {
++            Ok(Some((size, Cow::Borrowed(&bytes))))
++        });
++        assert_eq!(failed.unwrap_err().to_string(), "injected SRV error");
++        assert_eq!(atlas.texture_bytes(tile.texture_id), 0);
+         let reused = insert_tile(&atlas, key("reused"), size);
+         assert_eq!(reused.texture_id, first.texture_id);

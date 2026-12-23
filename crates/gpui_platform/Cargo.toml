@@ -53,6 +53,11 @@ harness = false
 required-features = ["bench-support"]
 
 [[bench]]
+name = "atlas_pages"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "atlas_upload"
 harness = false
 required-features = ["bench-support"]

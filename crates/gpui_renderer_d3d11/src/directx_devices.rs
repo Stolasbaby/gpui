@@ -126,11 +126,12 @@ fn get_adapter(
 )> {
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            let gpu_name = String::from_utf16_lossy(&desc.Description)
-                .trim_matches(char::from(0))
-                .to_string();
-            log::info!("Using GPU: {}", gpu_name);
+        // SAFETY: EnumAdapters returned a live adapter.
+        let desc = unsafe { adapter.GetDesc1()? };
+        let software =
+            desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+        if software != std::env::var_os("PROBE_HARDWARE").is_none() {
+            continue;
         }
         // Check to see whether the adapter supports Direct3D 11 and create
         // the device if it does.
@@ -144,6 +145,9 @@ fn get_adapter(
         )
         .log_err()
         {
+            let gpu_name = String::from_utf16_lossy(&desc.Description);
+            let kind = if software { "software" } else { "hardware" };
+            eprintln!("Adapter {kind} {}", gpu_name.trim_matches(char::from(0)));
             return Ok((adapter, device, context.unwrap(), feature_level));
         }
     }
