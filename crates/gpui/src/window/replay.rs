@@ -1,8 +1,8 @@
 use crate::app::AccessRecording;
-use crate::window::frame_records::FrameRecordId;
+use crate::window::{ClipBounds, frame_records::FrameRecordId};
 use crate::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId, Pixels,
-    SharedString, Size, TextStyle, Window, WindowAppearance,
+    AnyElement, App, AvailableSpace, Bounds, EntityId, GlobalElementId, Pixels, SharedString, Size,
+    TextStyle, Window, WindowAppearance,
 };
 
 /// What [`Window::prepaint_view`] leaves for [`Window::paint_view`].
@@ -34,21 +34,33 @@ struct ViewRecording {
 #[derive(PartialEq)]
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
-    content_mask: ContentMask<Pixels>,
-    content_clip_end: Option<crate::Point<Pixels>>,
+    paint: ViewPaintKey,
     text_style: TextStyle,
     appearance: WindowAppearance,
     image_cache_id: Option<EntityId>,
     rem_size: Pixels,
     client_inset: Option<Pixels>,
-    /// Stored as bits so that a NaN opacity still matches itself.
-    opacity_bits: u32,
     font_generation: usize,
     /// Whether the view is inside the focused element, which decides its `in_focus` styles.
     within_focused: bool,
 }
 
+/// Inherited values that hover and drag-over styles can change after prepaint.
+#[derive(PartialEq)]
+struct ViewPaintKey {
+    clip: ClipBounds,
+    /// Stored as bits so that a NaN opacity still matches itself.
+    opacity_bits: u32,
+}
+
 impl Window {
+    fn view_paint_key(&self) -> ViewPaintKey {
+        ViewPaintKey {
+            clip: self.content_clip(),
+            opacity_bits: self.element_opacity().to_bits(),
+        }
+    }
+
     fn deferred_groups_match(
         &self,
         record: FrameRecordId,
@@ -98,8 +110,7 @@ impl Window {
             window.with_element_state_mut::<ViewRecording, _>(global_id.unwrap(), |slot, window| {
                 let cache_key = ViewCacheKey {
                     bounds,
-                    content_mask: window.content_mask(),
-                    content_clip_end: window.content_clip_end,
+                    paint: window.view_paint_key(),
                     text_style: window.text_style(),
                     appearance: window.appearance(),
                     image_cache_id: window
@@ -108,7 +119,6 @@ impl Window {
                         .map(|cache| cache.entity_id()),
                     rem_size: window.rem_size(),
                     client_inset: window.client_inset(),
-                    opacity_bits: window.element_opacity().to_bits(),
                     font_generation: window.text_system().font_generation(),
                     within_focused: window.focus.is_some_and(|focused| {
                         window
@@ -200,12 +210,12 @@ impl Window {
                         .as_mut()
                         .filter(|recording| recording.record == record);
 
-                    // Hover and drag-over styles use the current frame's hit test, which isn't
-                    // known until prepaint finishes.
-                    let opacity_changed = recording
+                    // The hit test can change the clip after prepaint chose a recording.
+                    // Widening its masks can't restore primitives clipped away during paint.
+                    let paint_changed = recording
                         .as_ref()
                         .and_then(|recording| recording.cache_key.as_ref())
-                        .is_none_or(|key| key.opacity_bits != window.element_opacity().to_bits());
+                        .is_none_or(|key| key.paint != window.view_paint_key());
                     if let Some(element) = element {
                         window.record_paint(record, |window| {
                             let paint = |cx: &mut App| element.paint(window, cx);
@@ -216,13 +226,13 @@ impl Window {
                                 None => cx.detect_accessed_entities(paint).0,
                             }
                         });
-                        if opacity_changed && let Some(recording) = recording {
+                        if paint_changed && let Some(recording) = recording {
                             recording.cache_key = None;
                         }
                     } else {
                         window.reuse_paint_record(record);
                         window.rebind_reused_outer_groups(record, cx);
-                        if opacity_changed {
+                        if paint_changed {
                             window.request_animation_frame();
                         }
                     }

@@ -17351,6 +17351,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cached_view_recovers_content_clipped_on_its_first_paint(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.simulate_mouse_move(point(px(8.), px(8.)), None, crate::Modifiers::none());
+        cx.update(|window, cx| {
+            window.replace_root(cx, |_, cx| {
+                let child = fn_view(cx, |_, _| {
+                    div()
+                        .ml(px(32.))
+                        .size(px(16.))
+                        .bg(crate::red())
+                        .into_any_element()
+                });
+                FnView(Box::new(move |_, _| {
+                    div()
+                        .size(px(24.))
+                        .hover(|style| style.overflow_hidden())
+                        .child(cached_box(&child, 48.))
+                        .into_any_element()
+                }))
+            });
+        });
+        assert!(cx.update(|window, _| window.painted_quads().is_empty()));
+
+        // The first recording contains no quad to replay when the clip goes away.
+        cx.simulate_mouse_move(point(px(64.), px(8.)), None, crate::Modifiers::none());
+        assert_eq!(cx.update(|window, _| window.painted_quads().len()), 1);
+    }
+
+    #[gpui::test]
     fn cached_deferred_draw_follows_inherited_opacity(cx: &mut TestAppContext) {
         let mounted = Rc::new(Cell::new(false));
         let (root, cx) = cx.add_window_view({
