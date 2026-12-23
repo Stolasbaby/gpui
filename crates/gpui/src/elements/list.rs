@@ -1534,11 +1534,13 @@ impl StateInner {
 
         // Scrolling up can pass items that have yet to be measured, so measure them to find
         // the one that the distance leads to.
+        let mut crossed_items = Vec::new();
         if available_width.is_some()
             && let Some(anchor) = scroll_anchor.as_mut()
             && let Some(PendingScroll::FromEnd(mut distance)) = anchor.pending
         {
             cursor.seek(&Count(scroll_top.item_ix), Bias::Right);
+            let crosses_viewport = distance + padding.top >= available_height + self.overdraw;
             while scroll_top.item_ix > 0
                 && let Some(item) = cursor.item()
             {
@@ -1553,6 +1555,9 @@ impl StateInner {
                     break;
                 }
                 distance -= size.height;
+                if crosses_viewport {
+                    crossed_items.push((scroll_top.item_ix, item.with_measurement(size, true)));
+                }
                 cursor.prev();
                 scroll_top.item_ix -= 1;
             }
@@ -1792,7 +1797,7 @@ impl StateInner {
             }
         }
 
-        let measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
+        let mut measured_range = cursor.start().0..(cursor.start().0 + measured_items.len());
         // Rows in view keep their text for as long as they are drawn.
         let drawn_range = item_layouts
             .front()
@@ -1801,6 +1806,16 @@ impl StateInner {
         self.overdraw_text
             .borrow_mut()
             .retain(|ix, _| measured_range.contains(ix) && !drawn_range.contains(ix));
+        // Keep the heights measured on the way up beyond the new viewport, so
+        // scrolling back uses them too. Prefer the forward layout where the
+        // two passes overlap.
+        for (ix, item) in crossed_items.into_iter().rev() {
+            if ix == measured_range.end {
+                measured_items.push_back(item);
+                measured_range.end += 1;
+                measurements_changed = true;
+            }
+        }
         let scrolled_up = scroll_anchor.is_some_and(|anchor| anchor.scrolled_up);
         if !preserve_anchor || (!provisional && at_bottom && !scrolled_up) {
             follow_state.start_following();
@@ -3694,6 +3709,32 @@ mod test {
                 assert_eq!(state.logical_scroll_top(), expected, "wheel={wheel}");
             }
             assert_eq!(state.bounds_for_item(25).unwrap().top(), px(170.));
+        }
+    }
+
+    #[gpui::test]
+    fn scrolling_back_over_reflowed_rows_uses_their_measured_heights(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        for measure_all in [true, false] {
+            let state = ListState::new(20, crate::ListAlignment::Top, px(0.));
+            let state = if measure_all {
+                state.measure_all()
+            } else {
+                state
+            };
+            draw_list(&state, 400., |_| div().h(px(20.)).into_any(), cx);
+            state.scroll_to(list_offset(12, 10.));
+            state.remeasure();
+            let draw = |cx: &mut VisualTestContext| draw_painted_list(&state, [0.; 2], |_| 40., cx);
+            let before = draw(cx);
+            assert_eq!(before[0], (12, px(-20.), px(20.)));
+
+            // Row 11 is measured on the way up, but only rows 8 through 10
+            // fit in the new viewport. Scrolling back needs its new height.
+            simulate_wheel(165., cx);
+            assert_eq!(draw(cx)[0], (8, px(-15.), px(25.)));
+            simulate_wheel(-165., cx);
+            assert_eq!(draw(cx), before, "measure_all={measure_all}");
         }
     }
 
