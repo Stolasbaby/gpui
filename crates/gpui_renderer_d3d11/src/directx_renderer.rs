@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     ops::Range,
     rc::Rc,
     slice,
@@ -10,13 +11,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, CornerCurve, Corners, Damage, DamageRegion, DevicePixels, Edges, FrameDamage,
-    FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite, PaintSurface, PaintedFrame,
-    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
-    Quad, Rgba, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance,
-    quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, ContentMask, CornerCurve, Corners, Damage, DamageRegion, DevicePixels,
+    Edges, FrameDamage, FrameTarget, GpuSpecs, Hsla, MAX_DAMAGE_REGIONS, MonochromeSprite,
+    PaintSurface, PaintedFrame, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, Rgba, ScaledPixels, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
+use itertools::Either;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
@@ -187,6 +189,120 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+}
+
+/// The instances and draw ranges for one partial redraw. Keep the original batch order
+/// and texture IDs, but index each range into the array that will actually be uploaded.
+#[derive(Default)]
+struct PartialFrame<'a> {
+    shadows: Cow<'a, [Shadow]>,
+    quads: Cow<'a, [Quad]>,
+    underlines: Cow<'a, [Underline]>,
+    monochrome_sprites: Cow<'a, [MonochromeSprite]>,
+    subpixel_sprites: Cow<'a, [SubpixelSprite]>,
+    polychrome_sprites: Cow<'a, [PolychromeSprite]>,
+    batches: Vec<PrimitiveBatch>,
+}
+
+impl<'a> PartialFrame<'a> {
+    fn new(scene: &'a Scene, regions: &[DamageRegion]) -> Self {
+        // Leave one device pixel for antialiasing and rounding, as in FrameDamage.
+        let mut rects = [Bounds::default(); MAX_DAMAGE_REGIONS];
+        for (rect, region) in rects.iter_mut().zip(regions) {
+            *rect = Bounds::<DevicePixels>::from(*region)
+                .map(|p| p.0 as f32)
+                .dilate(1.0);
+        }
+        let rects = &rects[..regions.len()];
+        let visible = |bounds: Bounds<ScaledPixels>, mask: ContentMask<ScaledPixels>| {
+            rects.iter().any(|rect| {
+                // Reject only known separations. With a NaN edge, clip_to_mask
+                // can still use the finite edge of the other rectangle.
+                let outside = |b: Bounds<ScaledPixels>| {
+                    b.top().0 >= rect.bottom()
+                        || b.bottom().0 <= rect.top()
+                        || b.left().0 >= rect.right()
+                        || b.right().0 <= rect.left()
+                };
+                !outside(bounds) && !outside(mask.bounds)
+            })
+        };
+        let mut frame = Self::default();
+        for mut batch in scene.batches() {
+            let keep = match &mut batch {
+                // shadow_vertex clips the already expanded bounds, not shape_bounds.
+                PrimitiveBatch::Shadows(range) => {
+                    compact_batch(&scene.shadows, &mut frame.shadows, range, |s| {
+                        visible(s.bounds, s.content_mask)
+                    })
+                }
+                PrimitiveBatch::Quads(range) => {
+                    compact_batch(&scene.quads, &mut frame.quads, range, |q| {
+                        visible(q.bounds, q.content_mask)
+                    })
+                }
+                PrimitiveBatch::Underlines(range) => {
+                    compact_batch(&scene.underlines, &mut frame.underlines, range, |u| {
+                        visible(u.bounds, u.content_mask)
+                    })
+                }
+                PrimitiveBatch::MonochromeSprites { range, .. } => compact_batch(
+                    &scene.monochrome_sprites,
+                    &mut frame.monochrome_sprites,
+                    range,
+                    |s| visible(s.transformation.transform_bounds(s.bounds), s.content_mask),
+                ),
+                PrimitiveBatch::SubpixelSprites { range, .. } => compact_batch(
+                    &scene.subpixel_sprites,
+                    &mut frame.subpixel_sprites,
+                    range,
+                    |s| visible(s.transformation.transform_bounds(s.bounds), s.content_mask),
+                ),
+                PrimitiveBatch::PolychromeSprites { range, .. } => compact_batch(
+                    &scene.polychrome_sprites,
+                    &mut frame.polychrome_sprites,
+                    range,
+                    |s| visible(s.bounds, s.content_mask),
+                ),
+                PrimitiveBatch::Paths(_)
+                | PrimitiveBatch::Customs(_)
+                | PrimitiveBatch::Surfaces(_)
+                | PrimitiveBatch::NativeViews(_) => true,
+            };
+            if keep {
+                frame.batches.push(batch);
+            }
+        }
+        frame
+    }
+}
+
+/// Each source range is visited once, so only batch boundaries need new offsets.
+fn compact_batch<'a, T: Copy>(
+    source: &'a [T],
+    target: &mut Cow<'a, [T]>,
+    range: &mut Range<usize>,
+    visible: impl Fn(&T) -> bool,
+) -> bool {
+    let start = target.len();
+    let mut items = source[range.clone()].iter();
+    // A cursor often touches a single run in one batch. Borrow that run until
+    // another one needs to be packed next to it in the same instance buffer.
+    if target.is_empty() {
+        let Some(first) = items.position(&visible) else {
+            return false;
+        };
+        let first = range.start + first;
+        let count = 1 + items.by_ref().take_while(|item| visible(item)).count();
+        *target = Cow::Borrowed(&source[first..first + count]);
+    }
+    for item in items {
+        if visible(item) {
+            target.to_mut().push(*item);
+        }
+    }
+    *range = start..target.len();
+    target.len() > start
 }
 
 struct DirectXGlobalElements {
@@ -491,7 +607,7 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, None)?;
         self.draw_opaque_quads(&scene.quads, true)?;
         let opaque = self.read_render_target(raw)?;
         self.pre_draw(&[0.0; 4], scale, None)?;
@@ -509,7 +625,7 @@ impl D3D11Renderer {
         let scale = quad_depth_scale(count);
         let raw = WindowBackgroundAppearance::Opaque;
         self.pre_draw(&[0.0; 4], scale, None)?;
-        self.upload_scene_buffers(scene)?;
+        self.upload_scene_buffers(scene, None)?;
         self.clear_opaque_quads(&scene.quads, scale, None)?;
         self.draw_quads(0, count)?;
         let cleared = self.read_render_target(raw)?;
@@ -525,12 +641,14 @@ impl D3D11Renderer {
             .is_some_and(|devices| devices.clear_depth_rects)
     }
 
-    fn pre_draw(
+    /// Return the regions actually cleared. Without ClearView we must redraw the
+    /// whole target, and without a depth mask we must redraw the whole scissor.
+    fn pre_draw<'a>(
         &self,
         clear_color: &[f32; 4],
         depth_scale: f32,
-        damage: Option<&Damage>,
-    ) -> Result<()> {
+        damage: Option<&'a Damage>,
+    ) -> Result<Option<&'a [DamageRegion]>> {
         let resources = self.resources.as_ref().expect("resources missing");
         let devices = self.devices.as_ref().expect("devices missing");
         let device_context = &devices.device_context;
@@ -624,7 +742,7 @@ impl D3D11Renderer {
             device_context
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
-        Ok(())
+        Ok(partial.map(|(_, damage)| regions.unwrap_or(slice::from_ref(&damage.bounds))))
     }
 
     fn use_depth_format(&mut self, depth_format: DXGI_FORMAT) -> Result<()> {
@@ -831,8 +949,7 @@ impl D3D11Renderer {
         result
     }
 
-    /// Clear the damaged regions of the render target, or all of it, to `clear_color` and encode
-    /// every primitive batch of `scene` into it.
+    /// Clear and redraw the damaged regions of the render target, or all of it.
     pub(crate) fn render_region(
         &mut self,
         scene: &Scene,
@@ -841,8 +958,15 @@ impl D3D11Renderer {
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.use_depth_format(scene_depth_format(depth_scale))?;
-        self.pre_draw(&clear_color, depth_scale, damage)?;
-        self.upload_scene_buffers(scene)?;
+        let regions = self.pre_draw(&clear_color, depth_scale, damage)?;
+        // For large redraws, upload straight from the scene rather than copying most of it.
+        let partial = regions
+            .filter(|regions| {
+                regions.iter().map(|r| r.area()).sum::<i64>()
+                    <= i64::from(self.width) * i64::from(self.height) / 2
+            })
+            .map(|regions| PartialFrame::new(scene, regions));
+        self.upload_scene_buffers(scene, partial.as_ref())?;
 
         let annotation = self
             .devices
@@ -850,23 +974,32 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        // Clears, both quad passes and the cursor for intervening batches must agree
+        // on the compacted quad indices. The original depth step still separates them.
+        let quads = partial
+            .as_ref()
+            .map_or(scene.quads.as_slice(), |frame| &frame.quads);
+        if !quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({})", quads.len())),
                 )
             });
             if self.supports_sparse_damage() {
-                self.clear_opaque_quads(&scene.quads, depth_scale, damage)?;
+                self.clear_opaque_quads(quads, depth_scale, regions)?;
             } else {
-                self.draw_opaque_quads(&scene.quads, true)?;
+                self.draw_opaque_quads(quads, true)?;
             }
         }
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        let batches = match partial {
+            Some(frame) => Either::Left(frame.batches.into_iter()),
+            None => Either::Right(scene.batches()),
+        };
+        for batch in batches {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
@@ -1040,7 +1173,7 @@ impl D3D11Renderer {
         &self,
         quads: &[Quad],
         depth_scale: f32,
-        damage: Option<&Damage>,
+        regions: Option<&[DamageRegion]>,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
@@ -1062,12 +1195,7 @@ impl D3D11Renderer {
             right: self.width as i32,
             bottom: self.height as i32,
         };
-        let regions = match damage {
-            Some(damage) => damage
-                .sparse_regions()
-                .unwrap_or(slice::from_ref(&damage.bounds)),
-            None => slice::from_ref(&whole_target),
-        };
+        let regions = regions.unwrap_or(slice::from_ref(&whole_target));
 
         let mut draw_solid = false;
         for (quad_id, quad) in quads.iter().enumerate() {
@@ -1182,20 +1310,24 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+    fn upload_scene_buffers(
+        &mut self,
+        scene: &Scene,
+        partial: Option<&PartialFrame<'_>>,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let mut shrunk = false;
 
         shrunk |= self.pipelines.shadow_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.shadows,
+            partial.map_or(&scene.shadows[..], |frame| &frame.shadows),
         )?;
 
         shrunk |= self.pipelines.quad_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.quads,
+            partial.map_or(&scene.quads[..], |frame| &frame.quads),
         )?;
 
         if !scene.paths.is_empty() {
@@ -1240,25 +1372,29 @@ impl D3D11Renderer {
         shrunk |= self.pipelines.underline_pipeline.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.underlines,
+            partial.map_or(&scene.underlines[..], |frame| &frame.underlines),
         )?;
 
         shrunk |= self.pipelines.mono_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.monochrome_sprites,
+            partial.map_or(&scene.monochrome_sprites[..], |frame| {
+                &frame.monochrome_sprites
+            }),
         )?;
 
         shrunk |= self.pipelines.subpixel_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.subpixel_sprites,
+            partial.map_or(&scene.subpixel_sprites[..], |frame| &frame.subpixel_sprites),
         )?;
 
         shrunk |= self.pipelines.poly_sprites.update_buffer(
             &devices.device,
             &devices.device_context,
-            &scene.polychrome_sprites,
+            partial.map_or(&scene.polychrome_sprites[..], |frame| {
+                &frame.polychrome_sprites
+            }),
         )?;
 
         if shrunk {
@@ -2550,9 +2686,7 @@ pub(crate) mod shader_resources {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{
-        BorderStyle, Bounds, ContentMask, Corners, Edges, PathBuilder, Point, ScaledPixels,
-    };
+    use gpui::{BorderStyle, PathBuilder, Point, TransformationMatrix};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     use windows::core::{GUID, IUnknown, Interface};
 
@@ -2631,6 +2765,281 @@ mod tests {
             mask,
             gpui::blue().into(),
         ))
+    }
+
+    #[test]
+    fn partial_frame_packs_across_empty_sprite_batches() {
+        let mut scene = Scene::default();
+        let image = |index, x| {
+            let bounds = scaled_bounds(x, 4.0, 8.0, 8.0);
+            PolychromeSprite {
+                order: 0,
+                corner_curve: Default::default(),
+                pad: 0,
+                tile: gpui::AtlasTile {
+                    texture_id: AtlasTextureId {
+                        index,
+                        kind: gpui::AtlasTextureKind::Polychrome,
+                    },
+                    tile_id: gpui::TileId(0),
+                    padding: 0,
+                    bounds: Bounds::default(),
+                },
+                grayscale: false.into(),
+                opacity: 0.5,
+                bounds,
+                content_mask: ContentMask { bounds },
+                corner_radii: Corners::default(),
+            }
+        };
+        // Keep one image intersecting both regions and one in the antialias margin.
+        let first = image(0, 10.0);
+        let last = image(2, 49.5);
+        scene.polychrome_sprites = vec![image(0, 80.0), first, image(1, 96.0), last];
+        let regions = [
+            DamageRegion {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            },
+            DamageRegion {
+                left: 12,
+                top: 0,
+                right: 49,
+                bottom: 16,
+            },
+        ];
+        let frame = PartialFrame::new(&scene, &regions);
+        assert_eq!(frame.polychrome_sprites.as_ref(), [first, last]);
+        assert_eq!(frame.batches.len(), 2);
+        for (i, batch) in frame.batches.iter().enumerate() {
+            let PrimitiveBatch::PolychromeSprites { texture_id, range } = batch else {
+                panic!("expected an image batch");
+            };
+            assert_eq!(*range, i..i + 1);
+            assert_eq!(*texture_id, frame.polychrome_sprites[i].tile.texture_id);
+        }
+    }
+
+    #[test]
+    fn partial_frame_borrows_a_single_run_and_packs_separated_runs() {
+        let mut scene = Scene::default();
+        for x in [40., 0., 8., 56., 16.] {
+            scene.insert_primitive(solid_quad(x, 0., 8., 8., gpui::blue()));
+        }
+        scene.finish();
+        let mut region = DamageRegion {
+            left: 0,
+            top: 0,
+            right: 14,
+            bottom: 8,
+        };
+        let frame = PartialFrame::new(&scene, &[region]);
+        assert!(matches!(frame.quads, Cow::Borrowed(_)));
+        assert_eq!(frame.quads.as_ref(), &scene.quads[1..3]);
+        region.right = 24;
+        let frame = PartialFrame::new(&scene, &[region]);
+        assert_eq!(
+            frame.quads.as_ref(),
+            [scene.quads[1], scene.quads[2], scene.quads[4]]
+        );
+        assert!(matches!(&frame.batches[..], [PrimitiveBatch::Quads(range)] if *range == (0..3)));
+    }
+
+    #[test]
+    fn partial_redraw_keeps_transformed_sprites_and_shadow_blur_in_paint_order() -> Result<()> {
+        use gpui::{AtlasKey, FontId, GlyphId, RenderGlyphParams, point, px, size};
+
+        let mut renderer = test_renderer(256, 64)?;
+        let glyph = |subpixel_rendering| {
+            let key = AtlasKey::Glyph(RenderGlyphParams {
+                font_id: FontId(0),
+                glyph_id: GlyphId(1),
+                font_size: px(16.0),
+                subpixel_variant: point(0, 0),
+                scale_factor: 1.0,
+                is_emoji: false,
+                subpixel_rendering,
+                dilation: 0,
+            });
+            let bytes = vec![180; 16 * 16 * if subpixel_rendering { 4 } else { 1 }];
+            renderer
+                .sprite_atlas()
+                .get_or_insert_with(key, &mut || {
+                    Ok(Some((
+                        size(DevicePixels(16), DevicePixels(16)),
+                        bytes.as_slice().into(),
+                    )))
+                })?
+                .context("glyph tile")
+        };
+        let mono = glyph(false)?;
+        let subpixel = glyph(true)?;
+        let make_scene = |color| -> Result<Scene> {
+            let mut scene = Scene::default();
+            for x in [8.0, 100.0, 200.0] {
+                let fill = if x == 100.0 { gpui::white() } else { color };
+                scene.insert_primitive(solid_quad(x, 4.0, 24.0, 48.0, fill));
+                // Only the blurred fringe overlaps the changed background.
+                let mut shadow = test_shadow(x + 19.0, 4.0);
+                shadow.shape_bounds = scaled_bounds(x + 28.0, 8.0, 7.0, 8.0);
+                shadow.blur_radius = 6.0.into();
+                scene.insert_primitive(shadow);
+                let content_mask = ContentMask {
+                    bounds: scaled_bounds(0.0, 6.0, 256.0, 42.0),
+                };
+                let transformation = TransformationMatrix {
+                    rotation_scale: [[0.0, -1.0], [1.0, 0.0]],
+                    translation: [x + 29.0, 60.5],
+                };
+                scene.insert_primitive(MonochromeSprite {
+                    order: 0,
+                    animation: Default::default(),
+                    tile: mono,
+                    bounds: scaled_bounds(-50.0, 10.5, 16.0, 16.0),
+                    content_mask,
+                    color: gpui::green(),
+                    transformation,
+                });
+                scene.insert_primitive(solid_quad(x + 9.5, 19.0, 10.0, 13.0, gpui::blue()));
+                scene.insert_primitive(SubpixelSprite {
+                    order: 0,
+                    pad: 0,
+                    tile: subpixel,
+                    bounds: scaled_bounds(-40.0, 6.5, 16.0, 16.0),
+                    content_mask,
+                    color: gpui::white(),
+                    transformation,
+                });
+                scene.insert_primitive(triangle_path(
+                    x,
+                    ContentMask {
+                        bounds: Bounds::new(point(px(x), px(0.0)), size(px(12.0), px(12.0))),
+                    },
+                )?);
+            }
+            scene.finish();
+            Ok(scene)
+        };
+        renderer.render_changes(&make_scene(gpui::black())?, TEST_CLEAR_COLOR, 1)?;
+        let scene = make_scene(gpui::red())?;
+        // The mask spans all three columns. Only the rotated glyphs in the first
+        // column intersect this update, despite their negative local coordinates.
+        let frame = PartialFrame::new(
+            &scene,
+            &[DamageRegion {
+                left: 8,
+                top: 4,
+                right: 32,
+                bottom: 52,
+            }],
+        );
+        assert_eq!(frame.monochrome_sprites.len(), 1);
+        assert_eq!(frame.subpixel_sprites.len(), 1);
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+        assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_updates_leave_instances_in_the_gap_out_of_the_upload() -> Result<()> {
+        let mut renderer = test_renderer(256, 64)?;
+        if !renderer.supports_sparse_damage() {
+            return Ok(());
+        }
+        let mut scene = Scene::default();
+        for i in 0..128 {
+            let mut quad = solid_quad(0.0, 0.0, 256.0, 64.0, gpui::red().opacity(0.5));
+            // Only the content mask puts these quads outside both updates.
+            let x = 40.0 + i as f32;
+            quad.content_mask.bounds = scaled_bounds(x, 12.0, 1.0, 16.0);
+            scene.insert_primitive(quad);
+            scene.insert_primitive(test_shadow(x, 12.0));
+        }
+        for x in [4.0, 228.0] {
+            scene.insert_primitive(solid_quad(x, 10.0, 20.0, 20.0, gpui::blue()));
+        }
+        scene.finish();
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        assert!(renderer.pipelines.quad_pipeline.instances.capacity >= 128);
+        assert!(renderer.pipelines.shadow_pipeline.instances.capacity >= 128);
+
+        for frame in 0..INSTANCE_BUFFER_SHRINK_FRAMES {
+            let color = if frame % 2 == 0 {
+                gpui::green()
+            } else {
+                gpui::red()
+            };
+            for quad in &mut scene.quads {
+                if quad.bounds.size.width == ScaledPixels(20.0) {
+                    quad.background = color.into();
+                }
+            }
+            renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        }
+        // The scene is still large, but neither buffer needed the middle instances.
+        let quads = &renderer.pipelines.quad_pipeline.instances;
+        let shadows = &renderer.pipelines.shadow_pipeline.instances;
+        assert_eq!(quads.capacity, quads.initial_capacity);
+        assert_eq!(shadows.capacity, shadows.initial_capacity);
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+        assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_redraw_keeps_a_quad_with_an_indeterminate_mask_edge() -> Result<()> {
+        let mut renderer = test_renderer(64, 64)?;
+        let make_scene = |color| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(4.0, 4.0, 16.0, 16.0, color));
+            let mut overlay = solid_quad(8.0, 8.0, 16.0, 16.0, gpui::green().opacity(0.5));
+            // clip_to_mask can still use the finite right edge of the quad.
+            overlay.content_mask.bounds.size.width = ScaledPixels(f32::NAN);
+            scene.insert_primitive(overlay);
+            scene.finish();
+            scene
+        };
+        renderer.render_changes(&make_scene(gpui::red()), TEST_CLEAR_COLOR, 1)?;
+        let scene = make_scene(gpui::blue());
+        renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+        let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+        renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+        assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+        Ok(())
+    }
+
+    #[test]
+    fn redraw_includes_everything_cleared_without_a_depth_mask() -> Result<()> {
+        let mut renderer = test_renderer(256, 64)?;
+        let make_scene = |color| {
+            let mut scene = Scene::default();
+            for x in [8.0, 120.0] {
+                scene.insert_primitive(solid_quad(x, 8.0, 16.0, 16.0, color));
+            }
+            // One unchanged quad in the gap, one outside the scissor.
+            for x in [64.0, 224.0] {
+                scene.insert_primitive(solid_quad(x, 8.0, 16.0, 16.0, gpui::green()));
+            }
+            scene.finish();
+            scene
+        };
+        renderer.devices.as_mut().unwrap().clear_depth_rects = false;
+        renderer.render_changes(&make_scene(gpui::red()), TEST_CLEAR_COLOR, 1)?;
+        for color in [gpui::blue(), gpui::white()] {
+            let scene = make_scene(color);
+            renderer.render_changes(&scene, TEST_CLEAR_COLOR, 1)?;
+            let partial = renderer.read_render_target(WindowBackgroundAppearance::Opaque)?;
+            renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
+            assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
+            // Fall back from a single scissor to clearing the whole target.
+            renderer.devices.as_mut().unwrap().device_context1 = None;
+        }
+        Ok(())
     }
 
     #[test]
