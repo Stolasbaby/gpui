@@ -1,0 +1,17 @@
+diff --git a/crates/gpui_renderer_d3d11/src/headless.rs b/crates/gpui_renderer_d3d11/src/headless.rs
+index cf868e30c..b2dad20dc 100644
+--- a/crates/gpui_renderer_d3d11/src/headless.rs
++++ b/crates/gpui_renderer_d3d11/src/headless.rs
+@@ -42,7 +42,11 @@ impl D3D11HeadlessRenderer {
+             "invalid headless render target size: {size:?}"
+         );
+         self.renderer.try_resize(size)?;
+-        self.renderer.render(scene, CLEAR_COLOR)?;
++        if std::env::var_os("GPUI_REPLAY_PARTIAL").is_some() {
++            self.renderer.render_changes(scene, CLEAR_COLOR, 1)?;
++        } else {
++            self.renderer.render(scene, CLEAR_COLOR)?;
++        }
+         self.renderer.check_device()
+     }
+ 
