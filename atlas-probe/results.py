@@ -71,19 +71,46 @@ def compare(rows, columns, builds, *, stress=False):
                   'lower pairs', sum(r[k][2] for r in result), '/', len(rows)//2)
 
 
-def captures(rows, streams):
+def independent(path, a, b):
+    streams = defaultdict(lambda: defaultdict(list))
+    for row in read(path):
+        stream = streams[row['scene']][row['build']]
+        assert int(row['run']) == len(stream) + 1 and int(row['draws']) > 0
+        stream.append(row)
+    assert streams.keys() == a.keys() == b.keys()
+    different = []
+    for scene, records in streams.items():
+        assert set(records) == {'before', 'after'}
+        def sequence(build):
+            rows = records[build]
+            source = a if build == 'before' else b
+            assert sum(int(r['draws']) for r in rows) == int(source[scene]['draws'])
+            return [(r['bgra'], r['layout'], r['logical']) for r in rows]
+        x, y = sequence('before'), sequence('after')
+        if x != y:
+            different.append(scene)
+            print(scene, 'different ordered streams:', len(x), len(y))
+    print(len(streams)-len(different), '/', len(streams), 'complete sequences matched')
+
+
+def captures(rows, streams, separate=None):
     for adapter in sorted({r['adapter'] for r in rows}):
         group = [r for r in rows if r['adapter'] == adapter]
         before, after = 'snapshot-before', 'snapshot-after'
         a, b = [{r['scene']: r for r in group if r['build'] == build} for build in (before, after)]
         assert a.keys() == b.keys() and len(a) * 2 == len(group)
-        if streams:
+        use_separate = separate if group[0]['local_peak'] else None
+        if use_separate:
+            independent(use_separate, a, b)
+        elif streams:
             frames = read(streams / ('frames-warp.csv' if not group[0]['local_peak'] else 'frames-gpu.csv'))
             assert {r['scene'] for r in frames} == a.keys()
             print(len(frames), 'ordered runs')
         for scene in a:
             for field in ('peak_keys', 'peak_pages', 'occupied_bytes', 'peak_dedicated'):
                 assert a[scene][field] == b[scene][field]
+            if use_separate:
+                continue
             if streams:
                 stream = [r for r in frames if r['scene'] == scene]
                 assert [int(r['run']) for r in stream] == list(range(1, len(stream)+1))
@@ -108,13 +135,14 @@ if __name__ == '__main__':
     cli.add_argument('files', type=Path, nargs='+')
     cli.add_argument('--save')
     cli.add_argument('--streams', type=Path, help='Directory containing frames-{warp,gpu}.csv')
+    cli.add_argument('--independent-gpu', type=Path, help='Both unaligned GPU streams, including mismatches')
     args = cli.parse_args()
     data = [r for f in args.files for r in read(f)]
     if 'mode' in data[0]:
         builds = ['stress-before', next(r['build'] for r in data if r['build'] != 'stress-before')]
         compare(data, ['upload_ns', 'cycles', 'drained_ns'], builds, stress=True)
     elif 'draws' in data[0]:
-        captures(data, args.streams)
+        captures(data, args.streams, args.independent_gpu)
     else:
         compare(data, ['commit_mib', 'peak_mib', 'mcycles', 'cpu_ms', 'p95_ms', 'wall_ms'], ['before', 'after'])
     if args.save:
