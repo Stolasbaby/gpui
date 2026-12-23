@@ -19,7 +19,7 @@ use gpui_util::{
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use smallvec::SmallVec;
 use unicode_properties::{EmojiStatus, UnicodeEmoji as _};
-use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation as _};
 use windows::{
     Win32::{
         Foundation::*,
@@ -2831,7 +2831,8 @@ fn grapheme_aligned_runs<'a>(text: &str, runs: &'a [FontRun]) -> Cow<'a, [FontRu
         return aligned;
     }
 
-    let mut boundaries = text.grapheme_indices(true).map(|(i, _)| i).peekable();
+    let mut graphemes = text.graphemes(true);
+    let mut end = 0;
     let mut previous = None::<usize>;
     let mut start = 0;
     for (i, run) in runs.iter().enumerate() {
@@ -2841,8 +2842,22 @@ fn grapheme_aligned_runs<'a>(text: &str, runs: &'a [FontRun]) -> Cow<'a, [FontRu
         if let Some(previous) = previous
             && runs[previous].font_id == run.font_id
         {
-            while boundaries.next_if(|&i| i < start).is_some() {}
-            let end = boundaries.peek().copied().unwrap_or(text.len());
+            // Walk nearby boundaries, but for longer runs start just before the split.
+            // Keep context back to the last break so a string of regional indicators
+            // doesn't need to be counted from the beginning for each run.
+            if start > end + 2 * char::MAX_LEN_UTF8 {
+                let rest = &text[end..];
+                let from = text.floor_char_boundary(start - 1);
+                let mut cursor = GraphemeCursor::new(from - end, rest.len(), true);
+                end += cursor
+                    .next_boundary(rest, 0)
+                    .expect("the entire suffix is available")
+                    .expect("there is a character before the run");
+                graphemes = text[end..].graphemes(true);
+            }
+            while end < start {
+                end += graphemes.next().expect("run starts within text").len();
+            }
             if end > start {
                 let moved = (end - start).min(run.len);
                 let aligned = aligned.to_mut();
