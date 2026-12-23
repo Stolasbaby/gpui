@@ -437,10 +437,10 @@ fn sprite_region(
         return DamageRegion::default();
     }
     DamageRegion {
-        left: left.floor() as i32 - 1,
-        top: top.floor() as i32 - 1,
-        right: right.ceil() as i32 + 1,
-        bottom: bottom.ceil() as i32 + 1,
+        left: (left.floor() as i32).saturating_sub(1),
+        top: (top.floor() as i32).saturating_sub(1),
+        right: (right.ceil() as i32).saturating_add(1),
+        bottom: (bottom.ceil() as i32).saturating_add(1),
     }
 }
 
@@ -851,6 +851,27 @@ mod tests {
             ..turned
         };
         assert!(sprite_region(&bounds, &mask, &outside).is_empty());
+    }
+
+    #[test]
+    fn sprite_damage_preserves_saturating_pixel_margins() {
+        let bounds = Bounds::new(
+            point(ScaledPixels(-3e9), ScaledPixels(-3e9)),
+            crate::size(ScaledPixels(6e9), ScaledPixels(6e9)),
+        );
+        let mask = ContentMask { bounds };
+        for transformation in [
+            TransformationMatrix::unit(),
+            TransformationMatrix {
+                rotation_scale: [[-1., 0.], [0., -1.]],
+                translation: [0., 0.],
+            },
+        ] {
+            assert_eq!(
+                sprite_region(&bounds, &mask, &transformation),
+                region(i32::MIN, i32::MIN, i32::MAX, i32::MAX)
+            );
+        }
     }
 
     #[test]
