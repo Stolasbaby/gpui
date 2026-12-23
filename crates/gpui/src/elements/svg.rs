@@ -649,6 +649,61 @@ mod tests {
     }
 
     #[crate::test]
+    fn cached_animated_svg_follows_the_parent_hover_clip(cx: &mut TestAppContext) {
+        struct Panel(crate::Entity<AnimatedSvgView>);
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .ml(px(20.))
+                        .size(px(16.))
+                        // Without an id the hover style is only known in paint.
+                        .hover(|style| style.overflow_hidden())
+                        .child(
+                            self.0
+                                .clone()
+                                .cached(crate::StyleRefinement::default().size(px(16.))),
+                        ),
+                )
+            }
+        }
+
+        let renders = Rc::new(Cell::new(0));
+        let icon = cx.new(|_| AnimatedSvgView {
+            transformation: TimedTransformation::new(Duration::from_secs(1))
+                .to(Transformation::translate(point(px(48.), px(0.)))),
+            renders: renders.clone(),
+        });
+        let (panel, cx) = cx.add_window_view(|_, _| Panel(icon));
+        let clipped = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| {
+                let sprite = window.rendered_frame.scene.monochrome_sprites[0];
+                sprite
+                    .transformation
+                    .transform_bounds(sprite.bounds)
+                    .intersect(&sprite.content_mask.bounds)
+                    .is_empty()
+            })
+        };
+
+        // Halfway through the animation the SVG has moved beyond the panel's right edge.
+        let initial_renders = renders.get();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        panel.update(cx, |_, cx| cx.notify());
+        assert_eq!(renders.get(), initial_renders);
+        assert!(!clipped(cx));
+
+        cx.simulate_mouse_move(point(px(24.), px(8.)), None, crate::Modifiers::none());
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(clipped(cx), "the SVG should be clipped while hovering");
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+
+        cx.simulate_mouse_move(point(px(4.), px(8.)), None, crate::Modifiers::none());
+        assert!(!clipped(cx), "the SVG should be visible after leaving");
+    }
+
+    #[crate::test]
     fn svg_rotation_keeps_the_painted_center_at_fractional_scale(cx: &mut TestAppContext) {
         let cx = cx.add_empty_window();
         cx.simulate_scale_factor_change(1.25);
