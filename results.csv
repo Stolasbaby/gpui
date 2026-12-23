@@ -1,0 +1,7 @@
+revision,adapter,first_frame,last_frame,quad_upload_bytes_per_frame,quad_capacity_bytes,vs_min,vs_max,ps_min,ps_max,bgra_matches,present_s_ok,repeat_unchanged
+base,gpu,1,68,655680,1310720,32784,32784,16392,16392,68,68,68
+base,warp,1,68,655680,1310720,16392,16392,0,0,68,68,68
+candidate,gpu,1,68,655680,1310720,32784,32784,16392,16392,68,68,68
+candidate,warp,1,2,655680,1310720,16392,16392,0,0,2,2,2
+candidate,warp,3,65,320,1310720,8,8,0,0,63,63,63
+candidate,warp,66,68,320,10240,8,8,0,0,3,3,3

@@ -1,0 +1,177 @@
+diff --git a/crates/gpui_platform_windows/src/window.rs b/crates/gpui_platform_windows/src/window.rs
+index ae6936bab..3156b2a9a 100644
+--- a/crates/gpui_platform_windows/src/window.rs
++++ b/crates/gpui_platform_windows/src/window.rs
+@@ -2750,6 +2750,61 @@ pub(crate) mod tests {
+         )?
+     }
+ 
++    #[cfg(all(feature = "d3d11", feature = "bench-support"))]
++    #[test]
++    fn present_small_updates() -> anyhow::Result<()> {
++        use gpui::{DrawOutcome, PlatformWindow, Scene, WindowBounds};
++        use std::{mem::ManuallyDrop, rc::Rc};
++
++        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
++        inspect_window_on(
++            platform.clone(),
++            WindowBounds::Windowed,
++            None,
++            async move |_, hwnd, _| {
++                let inner = platform.window_for_test(hwnd).context("missing window")?;
++                inner.state.callbacks.request_frame.take();
++                inner.state.callbacks.resize.take();
++                let window = ManuallyDrop::new(super::WindowsWindow { inner });
++                let gpu = window.gpu_specs().context("missing adapter")?;
++                println!("{} software={}", gpu.device_name, gpu.is_software_emulated);
++                anyhow::ensure!(
++                    gpu.is_software_emulated == std::env::var_os("PROBE_WARP").is_some()
++                );
++                let mut scene = Scene::default();
++                for i in 0..4098 {
++                    let (x, y) = match i {
++                        4096 => (4, 4),
++                        4097 => (280, 4),
++                        _ => (40 + 3 * (i % 64), 40 + 3 * (i / 64)),
++                    };
++                    let bounds =
++                        Bounds::new(point(px(x as f32), px(y as f32)), size(px(2.), px(2.)))
++                            .scale(1.);
++                    scene.insert_primitive(gpui::Quad {
++                        bounds,
++                        content_mask: gpui::ContentMask { bounds },
++                        background: gpui::black().into(),
++                        ..Default::default()
++                    });
++                }
++                scene.finish();
++                anyhow::ensure!(scene.quads.len() == 4098);
++                for frame in 0..68 {
++                    let color = [gpui::red(), gpui::green(), gpui::blue()][frame % 3];
++                    for quad in &mut scene.quads {
++                        if quad.bounds.origin.y.0 == 4.0 {
++                            quad.background = color.into();
++                        }
++                    }
++                    anyhow::ensure!(window.draw_if_changed(&scene) == DrawOutcome::Presented);
++                    anyhow::ensure!(window.draw_if_changed(&scene) == DrawOutcome::Unchanged);
++                }
++                Ok(())
++            },
++        )?
++    }
++
+     #[cfg(feature = "d3d11")]
+     #[test]
+     fn a_scene_the_window_shows_is_not_presented_again() -> anyhow::Result<()> {
+diff --git a/crates/gpui_renderer_d3d11/src/directx_devices.rs b/crates/gpui_renderer_d3d11/src/directx_devices.rs
+index f7b65d0e6..5416e19d2 100644
+--- a/crates/gpui_renderer_d3d11/src/directx_devices.rs
++++ b/crates/gpui_renderer_d3d11/src/directx_devices.rs
+@@ -127,6 +127,13 @@ fn get_adapter(
+     for adapter_index in 0.. {
+         let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
+         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
++            #[cfg(feature = "bench-support")]
++            if std::env::var_os("PROBE_WARP").is_some()
++                && desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
++                    == 0
++            {
++                continue;
++            }
+             let gpu_name = String::from_utf16_lossy(&desc.Description)
+                 .trim_matches(char::from(0))
+                 .to_string();
+diff --git a/crates/gpui_renderer_d3d11/src/directx_renderer.rs b/crates/gpui_renderer_d3d11/src/directx_renderer.rs
+index 0c2001379..8a751e3cd 100644
+--- a/crates/gpui_renderer_d3d11/src/directx_renderer.rs
++++ b/crates/gpui_renderer_d3d11/src/directx_renderer.rs
+@@ -754,7 +754,32 @@ impl D3D11Renderer {
+             .take()
+             .map(|(_, painted)| painted)
+             .unwrap_or_default();
++        #[cfg(feature = "bench-support")]
++        let query = (scene.quads.len() == 4098)
++            .then(|| crate::headless::probe_start(self))
++            .transpose()?;
+         self.render(scene, clear_color(background_appearance))?;
++        #[cfg(feature = "bench-support")]
++        if let Some(finish) = query {
++            use std::hash::{DefaultHasher, Hasher};
++            let (vs, ps) = finish()?;
++            let buffer = &self.pipelines.quad_pipeline.instances;
++            let uploaded = buffer.written;
++            let allocated = buffer.capacity * size_of::<Quad>();
++            let actual = self.read_render_target(WindowBackgroundAppearance::Opaque)?;
++            anyhow::ensure!(actual.size().width.0 >= 282 && actual.size().height.0 >= 231);
++            let mut full =
++                Self::new_offscreen(&DirectXDevices::new()?, self.font_rendering_params)?;
++            full.try_resize(actual.size())?;
++            full.render_region(scene, clear_color(background_appearance), None)?;
++            anyhow::ensure!(actual == full.read_render_target(WindowBackgroundAppearance::Opaque)?);
++            let mut hash = DefaultHasher::new();
++            hash.write(actual.as_bytes());
++            println!(
++                "upload={uploaded} capacity={allocated} pixels=match vs={vs} ps={ps} bgra={:016x}",
++                hash.finish()
++            );
++        }
+         // The frame shows the tiles as they are now. Without a GPU, `render` already took these.
+         self.atlas.take_changes();
+         if self.present()? && painted.record(scene) {
+@@ -1714,6 +1739,8 @@ struct BatchParams {
+ }
+ 
+ struct StructuredBuffer<T> {
++    #[cfg(feature = "bench-support")]
++    written: usize,
+     label: &'static str,
+     buffer: ID3D11Buffer,
+     capacity: usize,
+@@ -1729,6 +1756,8 @@ impl<T> StructuredBuffer<T> {
+         let buffer = create_buffer(device, std::mem::size_of::<T>(), initial_capacity)?;
+         let view = create_buffer_view(device, &buffer)?;
+         Ok(StructuredBuffer {
++            #[cfg(feature = "bench-support")]
++            written: 0,
+             label,
+             buffer,
+             capacity: initial_capacity,
+@@ -1750,6 +1779,10 @@ impl<T> StructuredBuffer<T> {
+         if !data.is_empty() {
+             update_buffer(device_context, &self.buffer, data)?;
+         }
++        #[cfg(feature = "bench-support")]
++        {
++            self.written = size_of_val(data);
++        }
+         Ok(shrunk)
+     }
+ 
+diff --git a/crates/gpui_renderer_d3d11/src/headless.rs b/crates/gpui_renderer_d3d11/src/headless.rs
+index cf868e30c..896ab3388 100644
+--- a/crates/gpui_renderer_d3d11/src/headless.rs
++++ b/crates/gpui_renderer_d3d11/src/headless.rs
+@@ -101,6 +101,22 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
+     }
+ }
+ 
++#[cfg(feature = "bench-support")]
++pub(crate) fn probe_start(
++    renderer: &D3D11Renderer,
++) -> Result<impl FnOnce() -> Result<(u64, u64)> + use<>> {
++    let mut profiler = profiler::GpuFrameProfiler::new(renderer.device_context().clone());
++    let frame = profiler.begin_frame()?;
++    Ok(move || {
++        profiler.end_frame(frame)?;
++        let stats = profiler.take_stats()?;
++        Ok((
++            stats.vertex_shader_invocations[0],
++            stats.fragment_shader_invocations[0],
++        ))
++    })
++}
++
+ #[cfg(feature = "bench-support")]
+ mod profiler {
+     use std::collections::VecDeque;
