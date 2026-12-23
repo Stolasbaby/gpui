@@ -484,6 +484,21 @@ fn solid_fill(quad: &Quad) -> SolidFill {
     let Some(color) = quad.background.as_solid().filter(|color| color.a >= 1.0) else {
         return SolidFill::None;
     };
+    let finite_bounds = |bounds: Bounds<ScaledPixels>| {
+        [
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            bounds.size.width.0,
+            bounds.size.height.0,
+            bounds.right().0,
+            bounds.bottom().0,
+        ]
+        .iter()
+        .all(|edge| edge.is_finite())
+    };
+    if !finite_bounds(quad.bounds) || !finite_bounds(quad.content_mask.bounds) {
+        return SolidFill::Uncertain;
+    }
     let clip = quad.bounds.intersect(&quad.content_mask.bounds);
     let edges = [clip.left(), clip.top(), clip.right(), clip.bottom()].map(|edge| edge.as_f32());
     if edges.iter().any(|edge| !edge.is_finite()) {
@@ -491,6 +506,22 @@ fn solid_fill(quad: &Quad) -> SolidFill {
     }
     let is_shaped =
         quad.corner_radii != Corners::default() || quad.border_widths != Edges::default();
+    if is_shaped
+        && [
+            quad.corner_radii.top_left,
+            quad.corner_radii.top_right,
+            quad.corner_radii.bottom_left,
+            quad.corner_radii.bottom_right,
+            quad.border_widths.left,
+            quad.border_widths.top,
+            quad.border_widths.right,
+            quad.border_widths.bottom,
+        ]
+        .iter()
+        .any(|edge| !edge.as_f32().is_finite())
+    {
+        return SolidFill::Uncertain;
+    }
     let [left, top, right, bottom] = if is_shaped {
         // The same interior as in `opaque_quad_position`, without the pixels on its edges.
         let radii = &quad.corner_radii;
@@ -3075,6 +3106,17 @@ mod tests {
         renderer.render_region(&scene, TEST_CLEAR_COLOR, None)?;
         assert!(partial == renderer.read_render_target(WindowBackgroundAppearance::Opaque)?);
         Ok(())
+    }
+
+    #[test]
+    fn an_indeterminate_mask_cannot_be_cleared_as_a_solid_rectangle() {
+        let mut quad = solid_quad(8., 8., 16., 16., gpui::green());
+        assert!(matches!(solid_fill(&quad), SolidFill::Pixels(..)));
+        quad.content_mask.bounds.size.width = ScaledPixels(f32::NAN);
+        assert!(matches!(solid_fill(&quad), SolidFill::Uncertain));
+        quad.content_mask.bounds = quad.bounds;
+        quad.content_mask.bounds.origin.y = ScaledPixels(f32::NAN);
+        assert!(matches!(solid_fill(&quad), SolidFill::Uncertain));
     }
 
     #[test]
